@@ -105,11 +105,14 @@ uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python -e ".[dev,proposals]"
 ```
 
-Run the test suite (`81` unit, round-trip, adversarial regression, and NEON/Metal harness tests):
+### Tests and continuous integration
+
+[GitHub Actions](https://github.com/jasontitus/wxray/actions/workflows/ci.yml) builds the native extension on Apple Silicon with Python 3.12, runs Ruff and executes the full test suite. The [workflow](.github/workflows/ci.yml) runs on pushes to `main`, pull requests and manual dispatches. After installing the development dependencies above, run the same checks locally.
 
 ```bash
-.venv/bin/pytest -q
-.venv/bin/ruff check src tests
+source .venv/bin/activate
+python -m ruff check src tests
+python -m pytest -q
 ```
 
 ---
@@ -127,9 +130,22 @@ Run the test suite (`81` unit, round-trip, adversarial regression, and NEON/Meta
 # Token-budgeted X-Ray digest (<= 2,500 tokens, ideal for humans & LLMs):
 wxray scan /path/to/model --sample -f xray -o scan.xray.md
 
-# Complete machine-readable JSON schema (pass --full for exhaustive shard sweep):
+# Select every tensor. P7 still benchmarks a bounded sample per group.
 wxray scan /path/to/model --full -f json -o scan.json
 ```
+
+#### Reading the JSON estimates
+
+Start with `checkpoint.required_ram_before_after.coverage` for the checkpoint totals. Use `equivalence_groups[].coverage` to check how much of a particular group contributed to an estimate. The same bytes can appear in several probes, so adding their counts would overstate coverage.
+
+| Field | How to interpret it |
+| --- | --- |
+| `statistics_bytes` | Bytes examined by the combined P1–P3 pass. Compare with the group's `group_bytes` before relying on a constant-byte finding. |
+| `p7_bytes`, `p7_layers` | Bytes and layer IDs used by the best fast codec. A sampled scan can skip P7 for small groups. |
+| `p7_best_bytes`, `p7_best_layers` | Coverage of the highest compression ratio across all tested codecs, including slower archival options. |
+| `p8_elements`, `p8_layers` | Quantization sample size and layer IDs. Request P8 with `inspect --probes P8` to collect these measurements. |
+
+For FP32, `p3_lut_curves.global_h0_bpw` describes the high 16 bits. Use `estimated_h0_bpw` for the whole value. It adds the two low-byte entropies and can overestimate entropy when the bytes are correlated. Requesting P3 alone gives the same estimate as requesting P1–P3 together.
 
 ### 2. Quantization Suitability & RCO Target-RAM Budget Planner (`wxray advise`)
 Profiles every equivalence group (splitting boundary `L0`/`L_max`, recurrent/looped layers, and interior bands) with lossless codecs + Probe `P8` (`STQ` Hadamard incoherence, `GSQ` Lloyd-Max grids, `AWQ` column scaling, `SVDQuant` Marchenko-Pastur debiased rank-32 sketch) and solves the global Pareto-optimal mixed-precision `BEFORE -> AFTER` RAM plan:
@@ -147,7 +163,9 @@ wxray advise /path/to/model --target-ram-gb 16 --allow-entropy-coding
 
 P8 samples rows throughout each tensor and preserves contiguous 64-column groups. Its budget is at most 1,572,864 elements per tensor even in `--full` mode. The JSON maps `rtn_sqnr_db`, `rtn_index_h0_bpw` and `rtn_fse_index_bpw` give measured round-to-nearest quality, index entropy and encoded index cost for 2, 3, 4, 5, 6 and 8 bits. FSE costs include a local table when used and a length field per 16,384 indices. The planner adds one 16-bit scale per group, including short tails. Variable-length options require an explicit flag because dense inference throughput has not been measured.
 
-SQNR estimates describe weight reconstruction. Channel scaling uses weight norms. The sensitivity multipliers and trellis adjustments remain heuristics. Validate model quality separately on representative inputs. The benchmark examples above predate these sampling and pricing changes.
+SQNR measures weight reconstruction. A negative value means the error power exceeds the signal power. The advisor keeps a group lossless if P8 detects NaN, infinity or a nonzero signal too small for reliable measurement. An all-zero sample still needs verification across the tensor before using zero encoding.
+
+Channel scaling uses weight norms. The sensitivity multipliers and trellis adjustments remain heuristics. Validate model quality separately on representative inputs. The benchmark examples above predate these sampling and pricing changes.
 
 ### 3. Deep Statistical Probes & 4D Codec Tomography (`wxray inspect` & `wxray codecs`)
 * **Probes `P1–P6` & `P8` (`wxray inspect`):**
@@ -197,7 +215,7 @@ wxray verify-kernel /path/to/bf16_model \
 
 ## Checking estimate accuracy
 
-Run `.venv/bin/python -m pytest -q tests/test_estimate_accuracy.py` for small regression fixtures. On the larger synthetic inputs from the [December review](docs/review-2026-12.md), the updated probes gave the following results.
+Run `.venv/bin/python -m pytest -q tests/test_estimate_accuracy.py` for small regression fixtures. The [December review follow-up](docs/review-2026-12.md#implementation-and-verification) records the fixes, adversarial cases and remaining validation gaps. The larger synthetic fixtures produced these results.
 
 | Fixture | Updated result | Reference |
 | --- | --- | --- |
