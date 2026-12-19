@@ -1,3 +1,4 @@
+#include <cstring>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/string.h>
@@ -25,6 +26,7 @@ TensorDescriptor dict_to_tensor_desc(const nb::dict& d) {
     td.shard_path = nb::cast<std::string>(d["shard_path"]);
     td.byte_offset = nb::cast<uint64_t>(d["byte_offset"]);
     td.byte_length = nb::cast<uint64_t>(d["byte_length"]);
+    if (d.contains("sample_cap")) td.sample_cap = nb::cast<uint64_t>(d["sample_cap"]);
     td.rows = d.contains("rows") ? nb::cast<uint64_t>(d["rows"]) : 1;
     td.cols = d.contains("cols") ? nb::cast<uint64_t>(d["cols"]) : 1;
     td.dtype = parse_logical_dtype(nb::cast<std::string>(d["logical_dtype"]));
@@ -70,6 +72,36 @@ NB_MODULE(_wxray_core, m) {
     m.def("default_hardware_threads", &wxray::default_hardware_threads);
     m.def("clear_mmap_cache", []() { wxray::MmapArena::instance().clear(); });
 
+    m.def("duplicate_payloads", [](const nb::list& tensors) {
+        auto tds = wxray::list_to_tensor_descs(tensors);
+        nb::gil_scoped_release release;
+        std::map<std::string, std::vector<size_t>> candidates;
+        std::map<std::string, std::string> matches;
+        for (size_t i = 0; i < tds.size(); ++i) {
+            const auto& td = tds[i];
+            if (!td.byte_length) continue;
+            auto view = wxray::MmapArena::instance().acquire(td.shard_path, td.byte_offset, td.byte_length, false);
+            size_t n = std::min<size_t>(view.size(), 256);
+            wxray::Sha256Streamer hash;
+            for (size_t offset : {size_t(0), (view.size() - n) / 2, view.size() - n})
+                hash.update(view.data() + offset, n);
+            auto& possible = candidates[hash.finish_hex()];
+            for (size_t j : possible) {
+                const auto& other = tds[j];
+                auto ref = wxray::MmapArena::instance().acquire(other.shard_path, other.byte_offset, other.byte_length, false);
+                bool equal = view.size() == ref.size() && !std::memcmp(view.data(), ref.data(), view.size());
+                ref.evict_pages();
+                if (equal) {
+                    matches[td.name] = other.name;
+                    break;
+                }
+            }
+            if (!matches.count(td.name)) possible.push_back(i);
+            view.evict_pages();
+        }
+        return matches;
+    });
+
     m.def("sha256_hex_bytes", [](nb::bytes b) {
         return wxray::sha256_hex(reinterpret_cast<const uint8_t*>(b.c_str()), b.size());
     });
@@ -111,9 +143,12 @@ NB_MODULE(_wxray_core, m) {
             p1["sign_entropy_bits"] = res.p1.sign_entropy_bits;
             p1["exponent_entropy_bits"] = res.p1.exponent_entropy_bits;
             p1["mantissa_entropy_bits"] = res.p1.mantissa_entropy_bits;
+            p1["evaluated_bytes"] = res.p1.evaluated_bytes;
+            p1["exponent_lut_bpw"] = res.p1.exponent_lut_bpw;
             p1["byte_plane_h0_bits"] = res.p1.byte_plane_h0_bits;
 
             nb::dict p2;
+            p2["constant_low_bytes"] = res.p2.constant_low_bytes;
             p2["symbol_space"] = res.p2.symbol_space;
             p2["global_min"] = res.p2.global_min;
             p2["global_max"] = res.p2.global_max;
@@ -301,6 +336,7 @@ NB_MODULE(_wxray_core, m) {
                 d["codec"] = p.codec_name;
                 d["dict"] = p.dict_mode;
                 d["raw_bytes"] = p.raw_bytes;
+                d["sampled_layers"] = p.sampled_layers;
                 d["compressed_bytes"] = p.compressed_bytes;
                 d["shared_dict_bytes"] = p.shared_dict_bytes;
                 d["ratio"] = p.ratio;
@@ -365,6 +401,11 @@ NB_MODULE(_wxray_core, m) {
             d["sqnr3_stq_db"] = res.sqnr3_stq_db;
             d["sqnr4_rtn_db"] = res.sqnr4_rtn_db;
             d["sqnr4_gsq_db"] = res.sqnr4_gsq_db;
+            d["sqnr4_rotated_db"] = res.sqnr4_rotated_db;
+            d["channel_scaled_sqnr_db"] = res.channel_scaled_sqnr_db;
+            d["rtn_sqnr_db"] = res.rtn_sqnr_db;
+            d["rtn_index_h0_bpw"] = res.rtn_index_h0_bpw;
+            d["rtn_fse_index_bpw"] = res.rtn_fse_index_bpw;
             d["recommended_method"] = res.recommended_method;
             d["rationale"] = res.rationale;
             return d;

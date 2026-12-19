@@ -6,7 +6,7 @@ Most compression reports quote ratios on isolated tensor slices without answerin
 1. **Whole-Model Required RAM (`BEFORE -> AFTER`):** How many gigabytes of total model RAM/VRAM or SSD footprint are saved across the *entire* checkpoint—first with **zero precision loss**, and then across target device RAM tiers (`48 GB`, `32 GB`, `24 GB`, `16 GB`, `12 GB`) including KV-cache headroom?
 2. **Inference Viability (`GB/s` & `SIMD/GPU` Branchlessness):** Can lossless representations unpack faster than NVMe SSD streaming (`7–14 GB/s`) or fuse into CPU/GPU memory movement (`20–150+ GB/s`), and where can lossy layers skip runtime Walsh-Hadamard transforms (`GSQ` scalar) vs. requiring `STQ` Hadamard+Trellis, `AWQ` channel scaling, or `SVDQuant` low-rank branches?
 
-Every `wxray scan`, `advise`, `sim`, and `verify-kernel` report leads with **`BEFORE -> AFTER` whole-model required RAM**, and every lossless pipeline verifies **100% bit-exact SHA-256 parity**.
+`wxray scan` and `advise` estimate whole-model RAM. P7 verifies its sampled codec round trips byte for byte. Use `wxray sim --full --verify-sha256` to verify a concrete pipeline over all matching tensors.
 
 ---
 
@@ -41,7 +41,7 @@ Verified through all 4 hardware gates (Clang ASM X-Ray, fork-isolated `PROT_NONE
 1. **Full-Resolution `BF16` (`~30–35%` Whole-Model Lossless RAM Savings):**
    * In pretrained `BF16` weights (`Qwen3.8-27B`, `Gemma-4`), ~60,000 of the 65,536 16-bit codepoints are completely unused.
    * The 1 sign + 7 mantissa bits behave like near-uniform noise (`~7.97 bits`), so raw byte-oriented LZ4/Zstd on interleaved `BF16` bytes achieves `1.00x` (`0%` savings).
-   * However, the **8-bit `BF16` exponent (`bits[14:7]`)** spans two byte boundaries in little-endian memory and carries only **`2.55–2.67 bits` of Shannon entropy**. Bit-shifting out the 8-bit exponent (`field_split` + dual-plane `huf0` or `bf16_exponent_split` + planar 3-bit NEON/Metal LUT) shrinks full-resolution `BF16` models by **30–35% losslessly**.
+   * However, the **8-bit `BF16` exponent (`bits[14:7]`)** spans two byte boundaries in little-endian memory and carries only **`2.55–2.67 bits` of Shannon entropy**. Bit-shifting out the 8-bit exponent (`field_split` + per-plane `huf0` and `fse` or `bf16_exponent_split` + planar 3-bit NEON/Metal LUT) shrinks full-resolution `BF16` models by **30–35% losslessly**.
 2. **Already-Quantized & 2-Bit Ternary Checkpoints (`~9–25%+` Additional Whole-Model Lossless RAM Savings):**
    * **2-Bit Ternary (`uint2` in MLX/BitNet `.safetensors` & `TQ2_0` in `.gguf`):** Ternary `{-1, 0, +1}` models packed 4-per-byte in 2-bit crumbs leave 1 of 4 codepoints completely dead (`25%` wasted state space). `wxray` automatically detects `<= 3` active 2-bit codepoints per tensor and packs 5 trits into 1 base-243 byte (`3^5 = 243 <= 256` via `trit_pack5`), shrinking ternary weights by **`20.0%` losslessly (`2.00 -> 1.60 bpw`)** with a branchless 256-entry `uint16_t` LUT unpack—and **`25%+`** with `trit_huf0` on sparse ternary (`~60%` zeros).
    * **4-Bit (`MXFP4` / `NVFP4` / Affine `U32`):** Standard affine `4-bit` quantized weights (`uint4`, `group_size=64`) carry `~3.71 / 4.00 bpw` of entropy (`< 7%` lossless headroom on the 4-bit nibbles themselves), whereas `MXFP4` power-of-two `E8M0` scales often crush 32-element `FP4 E2M1` blocks into inner magnitude bins (`bimodal_fp4_block32` saves `15–22%` on crushed 4-bit blocks).
@@ -117,7 +117,11 @@ Run the test suite (`81` unit, round-trip, adversarial regression, and NEON/Meta
 ## 5-Step CLI Workflow
 
 ### 1. Global Lossless Checkpoint Triage (`wxray scan`)
-Zero-copy `mmap` + `POSIX_MADV_DONTNEED` 16 KB page eviction scans 55+ GB multi-shard checkpoints in `< 30s` (`--sample`) under `< 2 GB` resident RAM, ranking every tensor equivalence group by lossless byte savings:
+`scan` ranks tensor groups by estimated savings. Read the coverage line alongside the RAM estimates. JSON includes the evaluated bytes and layer IDs for each group and each reported codec result.
+
+* In sample mode, P1–P3 gather up to 8 MiB per selected tensor from across its rows. P7 spreads a 4 MiB budget across the selected tensors and offsets in each group. `--full` selects every tensor and raises the P7 budget to 16 MiB. Slow Zstd levels target 2 MiB of whole chunks. GGUF block de-interleaving remains capped at 4 MiB per tensor in both modes.
+* For BF16 and FP32, the RAM estimate counts per-tensor exponent escapes, LUT headers, sidecars and 128-byte padding. P1 reports FP32 byte entropies from low to high. The ceiling combines the upper 16-bit histogram with the two lower byte entropies. P2 flags constant low bytes in FP16 and FP32. Verify a sampled narrowing candidate with `inspect --probes P1,P2 --full` before converting.
+* `checkpoint.duplicate_tensors` lists byte-identical payloads with matching shape and dtype. The scan checks all bytes of each candidate pair and counts the copies separately in RAM totals.
 
 ```bash
 # Token-budgeted X-Ray digest (<= 2,500 tokens, ideal for humans & LLMs):
@@ -136,7 +140,14 @@ wxray advise /path/to/model --target-ram-gb 16 --kv-reserve-gb 2.5
 
 # Emit full machine-readable RCO ladder & per-group P8 physics JSON:
 wxray advise /path/to/model --target-ram-gb 24 -f json -o advise.json
+
+# Include variable-length quantized weights when the runtime supports decoding them
+wxray advise /path/to/model --target-ram-gb 16 --allow-entropy-coding
 ```
+
+P8 samples rows throughout each tensor and preserves contiguous 64-column groups. Its budget is at most 1,572,864 elements per tensor even in `--full` mode. The JSON maps `rtn_sqnr_db`, `rtn_index_h0_bpw` and `rtn_fse_index_bpw` give measured round-to-nearest quality, index entropy and encoded index cost for 2, 3, 4, 5, 6 and 8 bits. FSE costs include a local table when used and a length field per 16,384 indices. The planner adds one 16-bit scale per group, including short tails. Variable-length options require an explicit flag because dense inference throughput has not been measured.
+
+SQNR estimates describe weight reconstruction. Channel scaling uses weight norms. The sensitivity multipliers and trellis adjustments remain heuristics. Validate model quality separately on representative inputs. The benchmark examples above predate these sampling and pricing changes.
 
 ### 3. Deep Statistical Probes & 4D Codec Tomography (`wxray inspect` & `wxray codecs`)
 * **Probes `P1–P6` & `P8` (`wxray inspect`):**
@@ -147,14 +158,14 @@ wxray advise /path/to/model --target-ram-gb 24 -f json -o advise.json
   * `P5`: Scale-coupled `FP4 E2M1` / `UINT4` / `UINT2` block analysis ($H(W|S)$, scale-crushed blocks, bimodal 3b/4b coding, 2-bit ternary detection, `--allow-permutations` scale column sorting).
   * `P6`: Cross-expert MoE consensus (`LayerColMode`, 2D median expert, sibling `gate`/`up` coupling, and depth `ANOMALY_LAYERS`).
   * `P8`: Floating-point quantization suitability ($\mu_{\text{raw}} \to \mu_{\text{WHT64}}$, kurtosis $\kappa_{\text{raw}} \to \kappa_{\text{WHT64}}$, channel norm asymmetry, Marchenko-Pastur debiased stable rank & top-32 singular energy, and empirical 2b/3b/4b `RTN` / `AWQ` / `GSQ` / `STQ` / `SVD32` SQNRs).
-* **Probe `P7` (`wxray codecs`):** 4D `ChunkSize` (`4k`, `16k`, `expert`, `layer`) $\times$ `SIMD Pre-Filter` (`raw`, `field_split`, `byte_shuffle`, `bitshuffle`, `col_xor`, `col_delta`) $\times$ `Codec` (`lz4`, `lzbitmap`, `lzfse`, dual-plane `huf0`, `trit_pack5`, `trit_huf0`, clean-room NEON `turbopfor`, `zstd1..19`) $\times$ `Shared Context` (`none`, `layer_zdict`, `consensus_prefix`, `layer_shared_table`), reporting 1-thread and 4-thread `NetIO GB/s` against SSD bandwidth:
+* **Probe `P7` (`wxray codecs`):** 4D `ChunkSize` (`4k`, `16k`, `expert`, `layer`) $\times$ `SIMD Pre-Filter` (`raw`, `field_split`, `byte_shuffle`, `bitshuffle`, `col_xor`, `col_delta`) $\times$ `Codec` (`lz4`, `lzbitmap`, `lzfse`, per-plane `huf0` and `fse`, `trit_pack5`, `trit_huf0`, clean-room NEON `turbopfor`, `zstd1..19`) $\times$ `Shared Context` (`none`, `layer_zdict`, `consensus_prefix`, `layer_shared_table`), reporting 1-thread and 4-thread `NetIO GB/s` against SSD bandwidth:
 
 ```bash
 wxray inspect /path/to/model -m "layers.*.mlp.*" --probes P1,P2,P3,P4,P5,P6,P8 --allow-permutations
 wxray codecs /path/to/model -m "layers.*.mlp.*" \
   --chunks 16k,expert \
   --filters raw,field_split,bitshuffle,col_xor \
-  --codecs lz4,lzbitmap,huf0,turbopfor,zstd3,zstd19 \
+  --codecs lz4,lzbitmap,huf0,fse,turbopfor,zstd3,zstd19 \
   --disk-bw-gbps 7.5
 ```
 
@@ -184,11 +195,25 @@ wxray verify-kernel /path/to/bf16_model \
 
 ---
 
+## Checking estimate accuracy
+
+Run `.venv/bin/python -m pytest -q tests/test_estimate_accuracy.py` for small regression fixtures. On the larger synthetic inputs from the [December review](docs/review-2026-12.md), the updated probes gave the following results.
+
+| Fixture | Updated result | Reference |
+| --- | --- | --- |
+| Twelve BF16 layers with an unusual first layer | Sampled fast codec size was 62.8% of raw | 62.7% with the larger P7 budget and the same codecs |
+| Same layers, 3-bit exponent LUT | 25,165,824 → 17,702,400 bytes | Full simulation gave 17,702,400 bytes with SHA-256 parity |
+| BF16 values in FP32 | In-RAM estimate was 35.2% of raw and Huffman used 33.4% | 32.7% entropy bound |
+| Gaussian FP32 | Field split and Huffman used 83.4% of raw | 83.0% from exponent entropy plus 24 raw bits |
+| Embedding with decaying row norms | Sampled kurtosis was 170.29 | 161.78 across all rows |
+
+The [experiment script](docs/review_experiments.py) defines the fixtures and codec settings. Entropy bounds exclude framing costs. These checks cover weight storage and reconstruction, with no model inference or calibration data.
+
 ## Repository Layout
 
 * [`csrc/`](csrc/) — Native C++20 / ARM64 NEON / Objective-C++ Metal core (`_wxray_core`):
   * [`csrc/core/`](csrc/core/) — Zero-copy `MmapArena` with `POSIX_MADV_DONTNEED`, P-core `QoS` thread pool, streaming SHA-256.
-  * [`csrc/probes/`](csrc/probes/) — Vectorized probes `P1–P6`, `P7` multi-chunk pre-filter/codec engine (including dual-plane `huf0`, `trit_pack5`/`trit_huf0`, and clean-room BSD/MIT `p4_neon`), and `P8` quantization suitability engine (`STQ`, `GSQ`, `AWQ`, `SVDQuant`).
+  * [`csrc/probes/`](csrc/probes/) — Vectorized probes `P1–P6`, `P7` multi-chunk pre-filter/codec engine (including per-plane `huf0` and `fse`, `trit_pack5`/`trit_huf0`, and clean-room BSD/MIT `p4_neon`), and `P8` quantization suitability engine (`STQ`, `GSQ`, `AWQ`, `SVDQuant`).
   * [`csrc/sim/`](csrc/sim/) — Bit-exact framing, `bf16_exponent_split` / `fp32_exponent_split`, `lut_oob`, `bimodal_fp4_block32`, `trit_pack5`, and `pfor_tiled` simulator.
   * [`csrc/harness/`](csrc/harness/) — Fork-isolated `PROT_NONE` ARM64 NEON and Apple Metal compute verification & benchmarking runners.
 * [`src/weight_xray/`](src/weight_xray/) — Multi-format catalog reader (`.safetensors`, MLX, `.gguf`), RCO target-RAM mixed-precision advisor (`advisor.py`), diagnostics heuristics, token-budgeted X-Ray & JSON renderers (with optional exact pack `proposer.tokenizer_path` `Tokenizer`/`CompiledTokenizer` budgeting & token-level truncation), CLI, and multi-turn `optimize-engine`.

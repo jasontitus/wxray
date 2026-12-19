@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from weight_xray.catalog import CheckpointCatalog, EquivalenceGroup, TensorMeta, _format_index_range
-from weight_xray.render_xray import _fmt_bytes
-from weight_xray.runner import analyze_equivalence_group, compute_group_footprint_estimates
+from weight_xray.render_xray import _fmt_bytes, format_coverage
+from weight_xray.runner import analyze_equivalence_group, compute_group_footprint_estimates, summarize_coverage
 
 
 @dataclass
@@ -180,6 +180,7 @@ def _build_unit_options(
     total_ckpt_bytes: int,
     total_ckpt_params: int,
     is_metadata: bool,
+    allow_entropy_coding: bool = False,
 ) -> tuple[list[QuantOption], float]:
     raw_bytes = grp.total_bytes
     num_params = max(1, sum(t.num_logical_elements for t in grp.tensors))
@@ -217,6 +218,7 @@ def _build_unit_options(
     if (
         is_metadata
         or not p8.get("is_floating_point")
+        or not p8.get("rtn_sqnr_db")
         or phys_bw < 8.0
         or _is_router_or_sensitive_small(unit_name, grp.tensors, total_ckpt_bytes)
     ):
@@ -227,14 +229,10 @@ def _build_unit_options(
     s4_rtn = float(p8.get("sqnr4_rtn_db", 19.0))
     s3_gsq = float(p8.get("sqnr3_gsq_db", 14.6))
     s3_stq = float(p8.get("sqnr3_stq_db", 14.8))
-    s2_rtn = float(p8.get("sqnr2_rtn_db", 5.5))
-    s2_awq = float(p8.get("sqnr2_awq_db", 5.8))
     s2_gsq = float(p8.get("sqnr2_gsq_db", 9.2))
     s2_stq = float(p8.get("sqnr2_stq_db", 9.4))
     s2_svd = float(p8.get("sqnr2_svd32_db", 9.3))
 
-    awq_gain = max(0.0, s2_awq - s2_rtn)
-    wht_gain_2b = s2_stq - s2_gsq
     wht_gain_3b = s3_stq - s3_gsq
     svd_top32 = float(p8.get("svd_top32_energy_pct", 0.0))
 
@@ -265,23 +263,39 @@ def _build_unit_options(
             )
         )
 
-    # 8-bit tier (only smaller than lossless when source is >= 16-bit) & 6-bit tier (available on FP8 & BF16/FP16/FP32)
-    if phys_bw >= 16.0:
-        add_cand("q8", "8-bit Group-32 (Q8_0 / MLX-8b)", "Q8", 8.50, s4_gsq + 24.0)
-    if phys_bw >= 8.0:
-        add_cand("q6", "6-bit Superblock (Q6_K / MLX-6b)", "Q6", 6.56, s4_gsq + 12.0)
+    # One 16-bit scale per row-aligned group, including short tails.
+    scale_bpw = 16 * sum(t.rows * ((t.cols + 63) // 64) for t in grp.tensors) / num_params
+    for key, sqnr in p8["rtn_sqnr_db"].items():
+        bits = int(key)
+        if bits >= 5:
+            add_cand(f"q{bits}", f"{bits}-bit RTN group-64", f"Q{bits}", bits + scale_bpw, sqnr)
+        index_bpw = p8["rtn_fse_index_bpw"][key]
+        if allow_entropy_coding and index_bpw < bits:
+            add_cand(
+                f"fse{bits}", f"{bits}-bit RTN group-64 + FSE (variable-length)", "RTN_FSE",
+                index_bpw + scale_bpw, sqnr,
+            )
 
-    # 4-bit tier: pick AWQ/GPTQ-4b vs STQ-4b vs SVDQuant-4b vs GSQ-4b based on P8 physics
-    if wht_gain_2b >= 0.60 or float(p8.get("mu_raw_max", 0.0)) >= 25.0:
-        add_cand("q4", "4-bit Hadamard/Rotation (SpinQuant / EXL3-4b)", "STQ_4B", 4.25, s4_gsq + max(0.4, wht_gain_2b))
-    elif awq_gain >= 0.40 or float(p8.get("col_max_over_median", 1.0)) >= 2.2:
-        add_cand("q4", "4-bit Channel-Scaled (AWQ / GPTQ-actorder)", "AWQ_4B", 4.25, max(s4_gsq, s4_rtn + awq_gain))
-    else:
-        add_cand("q4", "4-bit Non-Uniform Scalar (GSQ-4b / Q4_K_M)", "Q4_GSQ", 4.25, s4_gsq)
+    # Compare the 4-bit candidates on the same rows instead of transferring a 2-bit gain.
+    q4 = [
+        (s4_gsq, "4-bit Non-Uniform Scalar (GSQ-4b)", "Q4_GSQ"),
+        (s4_rtn, "4-bit RTN group-64", "Q4_RTN"),
+        (p8["sqnr4_rotated_db"], "4-bit Hadamard + GSQ", "STQ_4B"),
+    ]
+    sqnr, label, family = max(q4)
+    add_cand("q4", label, family, 4 + scale_bpw, sqnr)
+    channel_bpw = 16 * sum(t.cols for t in grp.tensors) / num_params
+    for key, sqnr in p8["channel_scaled_sqnr_db"].items():
+        bits = int(key)
+        if sqnr > p8["rtn_sqnr_db"][key]:
+            add_cand(
+                f"scaled{bits}", f"{bits}-bit RTN with weight-based channel scaling", f"SCALED_RTN_{bits}B",
+                bits + scale_bpw + channel_bpw, sqnr,
+            )
 
     # 3-bit tier: GSQ-3b (fast scalar, no WHT) vs STQ-3b (Hadamard + Trellis)
     if wht_gain_3b >= 0.30 or float(p8.get("kurtosis_raw_max", 3.0)) >= 4.5:
-        add_cand("q3", "3-bit Hadamard+Trellis (STQ-3b / QTIP-3b)", "STQ_3B", 3.20, s3_stq + 0.45)
+        add_cand("q3", "3-bit Hadamard+Trellis (estimated)", "STQ_3B", 3.20, s3_stq + 0.45)
     else:
         add_cand("q3", "3-bit Non-Uniform Scalar (GSQ-3b, no WHT cost)", "GSQ_3B", 3.25, s3_gsq)
 
@@ -297,8 +311,8 @@ def _build_unit_options(
     add_cand("gsq2", "2-bit Non-Uniform Scalar (GSQ-2b)", "GSQ_2B", 2.25, s2_gsq)
 
     # Sub-2.2 bpw Hadamard + Trellis tiers (STQ 2.0 & STQ 1.75)
-    add_cand("stq2", "2.0-bpw Hadamard+Trellis (STQ-2.0 / EXL3-2b)", "STQ_2B", 2.10, s2_stq + 0.55)
-    add_cand("stq175", "1.75-bpw Hadamard+Trellis (STQ-1.75)", "STQ_1_75B", 1.85, max(1.0, s2_stq - 0.85))
+    add_cand("stq2", "2.0-bpw Hadamard+Trellis (STQ-2.0, estimated)", "STQ_2B", 2.10, s2_stq + 0.55)
+    add_cand("stq175", "1.75-bpw Hadamard+Trellis (STQ-1.75, estimated)", "STQ_1_75B", 1.85, max(1.0, s2_stq - 0.85))
 
     return options, sens_mult
 
@@ -449,6 +463,7 @@ def run_checkpoint_advisor(
     full: bool = False,
     seed: int = 1017,
     num_threads: int = 0,
+    allow_entropy_coding: bool = False,
 ) -> dict[str, Any]:
     """Profiles checkpoint equivalence groups with P1-P3, P7(fast), and P8, then solves RCO RAM budgets."""
     if target_ram_gb is not None and (not math.isfinite(target_ram_gb) or target_ram_gb <= 0.0):
@@ -482,7 +497,7 @@ def run_checkpoint_advisor(
             seed=seed,
             p7_chunks=["16k", "expert"],
             p7_filters=["raw", "field_split"],
-            p7_codecs=["lz4", "huf0"],
+            p7_codecs=["lz4", "huf0", "fse"],
             p7_dicts=["none"],
             multi_threads=2,
             num_threads=num_threads,
@@ -490,7 +505,7 @@ def run_checkpoint_advisor(
         fp = compute_group_footprint_estimates(sub_grp, probes)
         u_num_params = max(1, sum(t.num_logical_elements for t in sub_grp.tensors))
         opts, sens = _build_unit_options(
-            unit_name, sub_grp, band_tag, probes, fp, raw_total_bytes, total_params, is_scale_or_bias
+            unit_name, sub_grp, band_tag, probes, fp, raw_total_bytes, total_params, is_scale_or_bias, allow_entropy_coding
         )
         units.append(
             AllocationUnit(
@@ -581,6 +596,8 @@ def run_checkpoint_advisor(
                 "sensitivity_mult": round(u.sensitivity_mult, 2),
                 "lossless_after_bytes": u.options[0].after_bytes,
                 "lossless_mechanism": u.options[0].label,
+                "coverage": u.probes["coverage"],
+                "sub8_lossless_only": u.footprint["physical_bpw"] < 8,
                 "p8": p8 if p8.get("is_floating_point") else None,
             }
         )
@@ -593,6 +610,7 @@ def run_checkpoint_advisor(
             "container": catalog.container,
             "raw_bytes": raw_total_bytes,
             "total_logical_params": total_params,
+            "coverage": summarize_coverage([u.probes["coverage"] for u in units]),
             "lossless_after_bytes": lossless_bytes,
             "min_achievable_bytes": min_bytes,
             "kv_reserve_bytes": kv_bytes,
@@ -601,6 +619,7 @@ def run_checkpoint_advisor(
         "active_prescription_label": active_label,
         "active_prescription": active_plan,
         "unit_profiles": group_profiles,
+        "allow_entropy_coding": allow_entropy_coding,
     }
 
 
@@ -616,6 +635,7 @@ def render_advisor_xray(report: dict[str, Any], max_units: int = 16) -> str:
         f"* Raw Uncompressed (BEFORE):       {_fmt_bytes(raw_b)} (100.0%)",
     ]
 
+    lines.append(format_coverage(ckpt["coverage"], raw_b))
     for row in report["ram_ladder"]:
         aft = int(row["after_bytes"])
         tot_ram = aft + kv_b
@@ -632,9 +652,9 @@ def render_advisor_xray(report: dict[str, Any], max_units: int = 16) -> str:
     if not act["budget_feasible"]:
         lines.append(
             f"! WARNING: Requested weight budget ({_fmt_bytes(int(act['weight_budget_bytes']))}) is below "
-            f"the physical sub-2bpw floor ({_fmt_bytes(int(act['min_achievable_bytes']))}); showing minimum-RAM floor plan."
+            f"the minimum estimated size ({_fmt_bytes(int(act['min_achievable_bytes']))}); showing minimum-RAM floor plan."
         )
-    act_sqnr = "100% BIT-EXACT LOSSLESS" if act["all_lossless"] else f"Expected Whole-Model SQNR: ~{act['expected_model_sqnr_db']:.2f} dB"
+    act_sqnr = "100% BIT-EXACT LOSSLESS" if act["all_lossless"] else f"Estimated weight SQNR: ~{act['expected_model_sqnr_db']:.2f} dB"
     lines.append(
         f"WEIGHTS (BEFORE -> AFTER): {_fmt_bytes(raw_b)} -> {_fmt_bytes(int(act['after_bytes']))} "
         f"(saves {_fmt_bytes(int(act['saved_bytes']))} | -{act['saved_pct']:.1f}% | avg {act['average_effective_bpw']:.2f} bpw | {act_sqnr})"
@@ -647,6 +667,10 @@ def render_advisor_xray(report: dict[str, Any], max_units: int = 16) -> str:
     lines.append("")
     lines.append("[PER-GROUP RCO BIT-ALLOCATION & QUANTIZER SELECTION]")
     profiles = report["unit_profiles"]
+    if any(p["sub8_lossless_only"] for p in profiles):
+        lines.append("Already quantized sub-8-bit groups are restricted to lossless options.")
+    if report["allow_entropy_coding"]:
+        lines.append("Variable-length FSE options include framing. Dense inference speed is unmeasured.")
     allocs = act["allocations"]
     shown = 0
     for prof, al in zip(profiles, allocs, strict=True):
@@ -664,6 +688,7 @@ def render_advisor_xray(report: dict[str, Any], max_units: int = 16) -> str:
             f"({al['effective_bpw']:.2f} bpw) | ASSIGNED: {al['assigned_option']}"
         )
         if p8:
+            lines.append("  " + format_coverage(prof["coverage"], prof["before_bytes"]))
             lines.append(
                 f"  PHYSICS: mu={p8['mu_raw_mean']:.1f}->{p8['mu_wht64_mean']:.1f}(WHT) | "
                 f"kurt={p8['kurtosis_raw_mean']:.2f}->{p8['kurtosis_wht64_mean']:.2f} | "

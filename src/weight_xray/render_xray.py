@@ -149,6 +149,29 @@ def _select_canonical_p7_rows(rows: list[dict[str, Any]], max_rows: int = 5) -> 
     return chosen[:max_rows]
 
 
+def format_coverage(coverage: dict[str, Any], total: int) -> str:
+    parts = []
+    for key, label, layer_key in (
+        ("statistics_bytes", "P1–3", "sampled_layers"),
+        ("p7_bytes", "P7 fast", "p7_layers"),
+        ("p7_best_bytes", "P7 best ratio", "p7_best_layers"),
+        ("p8_bytes", "P8", "p8_layers"),
+    ):
+        if not coverage.get(key):
+            continue
+        layers = coverage.get(layer_key, [])
+        if key == "p7_best_bytes" and coverage[key] == coverage.get("p7_bytes") and layers == coverage.get("p7_layers"):
+            continue
+        scope = ""
+        if layers:
+            contiguous = len(layers) == layers[-1] - layers[0] + 1
+            scope = f" layers {layers[0]}–{layers[-1]}" if contiguous and len(layers) > 2 else f" layers {layers}"
+        parts.append(f"{label} {coverage[key]:,}/{total:,} B{scope}")
+        if key == "p8_bytes":
+            parts[-1] += f" ({coverage['p8_elements']:,} elements)"
+    return "COVERAGE: " + " | ".join(parts) if parts else ""
+
+
 def render_group_xray_block(
     grp: EquivalenceGroup,
     total_ckpt_bytes: int,
@@ -176,6 +199,9 @@ def render_group_xray_block(
     )
 
     lines.append(f"GROUP: {grp.pattern}")
+    coverage = format_coverage(probes.get("coverage", {}), grp.total_bytes)
+    if coverage:
+        lines.append(coverage)
     lines.append(
         f"COUNT: {grp.tensor_count:,} tensors | SHAPE: {grp.shape_summary} ({each_b:,} B each) | "
         f"SHARE: {_fmt_bytes(grp.total_bytes)} ({pct:.2f}% of model)"
@@ -342,6 +368,13 @@ def render_group_xray_block(
             f"-> REC: {p8['recommended_method']}"
         )
 
+        if p8.get("rtn_fse_index_bpw") and not compact:
+            rates = [
+                f"{k}b {p8['rtn_sqnr_db'][k]:.1f} dB / {p8['rtn_fse_index_bpw'][k]:.2f} bpw"
+                for k in p8["rtn_sqnr_db"]
+            ]
+            lines.append("RTN SQNR / FSE index cost before scales: " + " | ".join(rates))
+
     if diagnosis:
         lines.append("")
         lines.append("[DIAGNOSIS]")
@@ -363,6 +396,7 @@ def render_xray_digest(
     disk_bw_gbps: float = 7.5,
     max_tokens: int = 2500,
     tokenizer_path: str | Path | None = None,
+    duplicates: list[dict[str, Any]] | None = None,
 ) -> str:
     rollup = compute_checkpoint_ram_rollup(catalog.total_bytes, group_results)
     raw_b = int(rollup["before_bytes"])
@@ -386,8 +420,15 @@ def render_xray_digest(
         f"(saves {_fmt_bytes(int(rollup['fast_codec_saved_bytes']))} | -{rollup['fast_codec_saved_pct']:.1f}% RAM/SSD | {rollup['fast_codec_ratio']:.2f}x)",
         f"* Max Lossless Ceiling (zstd-19/H0): {_fmt_bytes(raw_b)} -> {_fmt_bytes(ceil_b)} "
         f"(saves {_fmt_bytes(int(rollup['lossless_ceiling_saved_bytes']))} | -{rollup['lossless_ceiling_saved_pct']:.1f}% max | {rollup['lossless_ceiling_ratio']:.2f}x)",
+        format_coverage(rollup["coverage"], raw_b),
         "=" * 78,
     ]
+    if duplicates:
+        summary_lines.append(
+            f"DUPLICATES: {len(duplicates)} identical payloads ({_fmt_bytes(sum(d['bytes'] for d in duplicates))}, "
+            "counted separately in the estimates)"
+        )
+        summary_lines.extend(f"  {d['name']} = {d['identical_to']}" for d in duplicates[:3])
     header = "\n".join(summary_lines)
 
     blocks = [

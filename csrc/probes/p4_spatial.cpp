@@ -283,11 +283,15 @@ P4SpatialResult run_probe_p4(
     parallel_for(tensors.size(), num_threads, [&](size_t idx, size_t) {
         const auto& td = tensors[idx];
         auto& acc = accs[idx];
-        auto view = MmapArena::instance().acquire(td.shard_path, td.byte_offset, td.byte_length, true);
+        const size_t row_cap = orig_W <= 4 ? 256 : (orig_W == 8 ? 4096 : 1024);
+        const size_t elems = std::min<size_t>(2 * 1024 * 1024, row_cap * td.cols);
+        TensorSample view(td, std::max<size_t>(1, elems * orig_W / 8));
+        const auto available = logical_element_count(view.size(), td.dtype);
+        if (!available) return;
 
         std::vector<uint8_t> mat;
         size_t rows = 0, cols = 0;
-        extract_2d_u8_plane(view.data(), view.size(), td.dtype, td.rows, td.cols, mat, rows, cols);
+        extract_2d_u8_plane(view.data(), view.size(), td.dtype, td.rows, std::min(td.cols, available), mat, rows, cols);
         if (rows > 0 && cols > 0) {
             size_t n_el = rows * cols;
             const uint8_t* raw_p = view.data();

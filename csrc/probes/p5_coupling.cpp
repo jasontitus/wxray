@@ -72,7 +72,7 @@ double evaluate_scale_permutation_gain(const TensorDescriptor& scale_td) {
     size_t raw_cols = scale_td.cols > 0 ? static_cast<size_t>(scale_td.cols) : 1;
     size_t max_read = std::min<size_t>(scale_td.byte_length, 512 * raw_cols * elem_bytes);
     if (max_read == 0) return 0.0;
-    auto view = MmapArena::instance().acquire(scale_td.shard_path, scale_td.byte_offset, max_read, true);
+    TensorSample view(scale_td, max_read);
     size_t rows = view.size() / (raw_cols * elem_bytes);
     rows = std::min<size_t>(rows, 512);
     size_t cols = std::min<size_t>(raw_cols, 1024);
@@ -190,7 +190,7 @@ P5CouplingResult run_probe_p5(
         auto& acc = accs[idx];
         acc.pair16_hist.assign(65536, 0);
 
-        auto w_view = MmapArena::instance().acquire(wtd.shard_path, wtd.byte_offset, wtd.byte_length, true);
+        TensorSample w_view(wtd, 2ULL * 1024 * 1024, out.block_size * W / 8);
         const uint8_t* w_ptr = w_view.data();
         size_t w_bytes = w_view.size();
 
@@ -213,7 +213,7 @@ P5CouplingResult run_probe_p5(
                 s_col_medians.resize(s_cols, 127);
                 std::vector<uint8_t> col_vals(s_rows);
                 for (size_t c = 0; c < s_cols; ++c) {
-                    for (size_t r = 0; r < s_rows; ++r) col_vals[r] = s_ptr[r * s_cols + c];
+                    for (size_t r = 0; r < s_rows; ++r) col_vals[r] = s_ptr[((2 * r + 1) * (s_bytes / s_cols) / (2 * s_rows)) * s_cols + c];
                     std::nth_element(col_vals.begin(), col_vals.begin() + s_rows / 2, col_vals.end());
                     s_col_medians[c] = col_vals[s_rows / 2];
                 }
@@ -280,10 +280,11 @@ P5CouplingResult run_probe_p5(
                 uint16_t active_mask = 0;
                 uint32_t top_count = 0;
 
-                bool has_scale = (s_ptr != nullptr && b < s_bytes);
-                uint8_t sc = has_scale ? s_ptr[b] : 0;
+                size_t scale_idx = w_view.source_offset(b * blk_bytes) / blk_bytes;
+                bool has_scale = (s_ptr != nullptr && scale_idx < s_bytes);
+                uint8_t sc = has_scale ? s_ptr[scale_idx] : 0;
                 uint8_t rel_sc = (has_scale && !s_col_medians.empty())
-                                     ? static_cast<uint8_t>(sc - s_col_medians[b % s_cols])
+                                     ? static_cast<uint8_t>(sc - s_col_medians[scale_idx % s_cols])
                                      : 0;
 
                 bool vec16_all_z0 = true, vec16_all_z1 = true;

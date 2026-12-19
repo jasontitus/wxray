@@ -59,7 +59,7 @@ def synthesize_group_diagnosis(
     oob_curves = p3.get("oob_curves") or []
     best_oob_2b = next((c for c in oob_curves if c.get("k_entries") == 4), None)
     best_simd_bpw = float(bit_w)
-    if best_oob_2b and float(best_oob_2b.get("effective_bpw", bit_w)) < bit_w * 0.75:
+    if logical_dtype != "fp32" and best_oob_2b and float(best_oob_2b.get("effective_bpw", bit_w)) < bit_w * 0.75:
         bpw = float(best_oob_2b["effective_bpw"])
         best_simd_bpw = min(best_simd_bpw, bpw)
         saved_gb = (group_total_bytes * (1.0 - bpw / bit_w)) / 1e9
@@ -120,19 +120,21 @@ def synthesize_group_diagnosis(
             f"{p8.get('sqnr2_gsq_db', 0.0):.1f}/{p8.get('sqnr2_stq_db', 0.0):.1f} dB."
         )
 
-    # 3b. Full-resolution BF16/FP32 exponent-split diagnosis
-    if logical_dtype in ("bf16", "fp32") and p1:
-        exp_h0 = float(p1.get("exponent_entropy_bits", 8.0) or 8.0)
-        phys_w = 16.0 if logical_dtype == "bf16" else 32.0
-        if exp_h0 <= 3.3:
-            est_bpw = (phys_w - 8.0) + max(exp_h0 + 0.45, 3.15)
-            saved_gb = (group_total_bytes * max(0.0, 1.0 - est_bpw / phys_w)) / 1e9
-            best_simd_bpw = min(best_simd_bpw, est_bpw)
-            bullets.append(
-                f"Full-res {logical_dtype.upper()} exponent concentration (exp H0={exp_h0:.2f}b vs mantissa noise): "
-                f"8-bit exponent split + 3b OOB LUT / field_split+huf0 cuts {phys_w:.0f} -> ~{est_bpw:.2f} bpw "
-                f"(saves ~{saved_gb:.2f} GB losslessly)."
-            )
+    low = p2.get("constant_low_bytes", [])
+    if low:
+        complete = probes.get("coverage", {}).get("statistics_bytes") == group_total_bytes
+        scope = "All values" if complete else "Sampled values"
+        remaining_bits = (32 if logical_dtype == "fp32" else 16) - 8 * len(low)
+        method = "BF16" if low == [0, 0] else f"{remaining_bits}-bit storage plus the constant"
+        note = "" if complete else " Verify the entire group before narrowing."
+        bullets.append(f"{scope} have constant low bytes {low} and can use {method} losslessly.{note}")
+    rates = p1.get("exponent_lut_bpw", [])
+    if rates and min(rates) < p1["physical_bit_width"] - 8 * len(low):
+        bits = 3 + rates.index(min(rates))
+        bullets.append(
+            f"{logical_dtype.upper()} exponent split with a {bits}-bit OOB LUT estimates "
+            f"{min(rates):.2f} bpw including aligned escapes."
+        )
 
     # 4. Section 3 P7 Codec Tomography Differential Heuristics
     if p7:

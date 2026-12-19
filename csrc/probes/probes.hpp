@@ -43,9 +43,12 @@ struct P1BitplaneResult {
     double exponent_entropy_bits = 0.0;
     double mantissa_entropy_bits = 0.0;
     std::vector<double> byte_plane_h0_bits;
+    std::vector<double> exponent_lut_bpw;  // 3 and 4 bits, including framing
+    uint64_t evaluated_bytes = 0;
 };
 
 struct P2SupportResult {
+    std::vector<uint32_t> constant_low_bytes;  // least significant first
     uint32_t symbol_space = 256;
     uint32_t global_min = 0;
     uint32_t global_max = 0;

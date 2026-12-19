@@ -41,6 +41,7 @@ struct TensorDescriptor {
     int32_t layer_idx = -1;
     int32_t expert_idx = -1;
     std::string role;
+    uint64_t sample_cap = 0;  // P1-P3 only. Keep the physical extent for independently bounded probes.
 };
 
 struct MappedFileEntry {
@@ -90,6 +91,23 @@ private:
         std::list<std::string>::iterator lru_it;
     };
     std::unordered_map<std::string, CacheItem> cache_;
+};
+
+// Gather bounded, evenly spaced runs of whole rows. Uncapped reads stay zero-copy.
+// Keep the mapping to physical offsets so P5 reads the scale for the same block.
+class TensorSample {
+public:
+    TensorSample(const TensorDescriptor& td, size_t cap, size_t alignment = 1);
+    const uint8_t* data() const { return buf_.empty() ? view_.data() : buf_.data(); }
+    size_t size() const { return buf_.empty() ? view_.size() : buf_.size(); }
+    size_t source_offset(size_t offset) const;
+    void evict_pages() const { view_.evict_pages(); }
+
+private:
+    MappedView view_;
+    std::vector<uint8_t> buf_;
+    size_t run_bytes_ = 0;
+    size_t source_runs_ = 0;
 };
 
 uint32_t logical_bit_width(LogicalDType dt);

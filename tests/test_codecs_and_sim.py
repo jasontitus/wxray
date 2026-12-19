@@ -55,7 +55,27 @@ def test_p7_tomography_matrix_with_dictionaries(mxfp4_moe_checkpoint: Path) -> N
     assert any(r["dict"] == "layer_zdict" for r in rows)
     assert any(r["dict"] == "consensus_prefix" for r in rows)
     assert any(r["dict"] == "layer_shared_table" and r["codec"] == "huf0" for r in rows)
-    assert any(r["io_accelerating"] is True for r in rows)
+    # A loaded machine may have no winners at 7.5 GB/s. Check the modeled
+    # read + decode time and the acceleration decision for every result.
+    for row in rows:
+        read_seconds = row["compressed_bytes"] / (7.5 * 1e9)
+        decode_seconds = row["raw_bytes"] / (row["decomp_1t_gbps"] * 1e9)
+        expected = row["raw_bytes"] / (read_seconds + decode_seconds) / 1e9
+        assert row["net_io_1t_gbps"] == pytest.approx(expected)
+        assert row["io_accelerating"] is (expected > 7.5)
+
+
+def test_p7_acceleration_depends_on_disk_bandwidth(mxfp4_moe_checkpoint: Path) -> None:
+    cat = load_checkpoint_catalog(mxfp4_moe_checkpoint)
+    grp = cat.match_groups("layers.*.experts.*.scales")[0]
+    for disk_speed, accelerates in ((0.01, True), (1000.0, False)):
+        probes, _ = analyze_equivalence_group(
+            cat, grp, {"P7"}, p7_chunks=["16k"], p7_filters=["raw"], p7_codecs=["huf0"],
+            p7_dicts=["none"], disk_bw_gbps=disk_speed, multi_threads=1,
+        )
+        (row,) = probes["p7_codec_all"]
+        assert row["ratio"] > 1.5
+        assert row["io_accelerating"] is accelerates
 
 
 def test_section5_sim_dsl_golden_and_all_terminal_ops(mxfp4_moe_checkpoint: Path) -> None:

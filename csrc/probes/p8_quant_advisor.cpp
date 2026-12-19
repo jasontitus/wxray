@@ -1,5 +1,8 @@
 #include "probes/p8_quant_advisor.hpp"
 #include "core/thread_pool.hpp"
+#include "probes/p7_codecs.hpp"
+
+#include <array>
 
 #include <algorithm>
 #include <cmath>
@@ -104,25 +107,27 @@ void decode_f32_sample(
     if (full_cols > total_elems) full_cols = total_elems;
     size_t full_rows = std::max<size_t>(1, total_elems / std::max<size_t>(1, full_cols));
 
-    rows_out = std::min(full_rows, max_rows);
     cols_out = std::min(full_cols, max_cols);
-    size_t bytes_needed = std::min<size_t>(td.byte_length, rows_out * full_cols * elem_bytes);
-    auto view = MmapArena::instance().acquire(td.shard_path, td.byte_offset, bytes_needed, true);
+    // Spend the same element budget on more rows for narrow, frequency-ordered embeddings.
+    rows_out = std::min(full_rows, std::min<size_t>(4096, max_rows * max_cols / cols_out));
+    auto view = MmapArena::instance().acquire(td.shard_path, td.byte_offset, td.byte_length, false);
     const uint8_t* ptr = view.data();
 
-    rows_out = std::min(rows_out, view.size() / std::max<size_t>(1, full_cols * elem_bytes));
-    if (rows_out == 0) {
-        rows_out = 1;
-        cols_out = std::min(max_cols, view.size() / elem_bytes);
-        full_cols = cols_out;
+    // Sample whole 64-column quantization groups, keeping the same columns in each row.
+    std::vector<size_t> columns(cols_out);
+    for (size_t c = 0; c < cols_out; ++c) {
+        columns[c] = full_cols == cols_out ? c :
+            ((2 * (c / 64) + 1) * (full_cols / 64) / (2 * (cols_out / 64))) * 64 + c % 64;
     }
     out_mat.resize(rows_out * cols_out, 0.0f);
     non_finite_cnt = 0;
 
     for (size_t r = 0; r < rows_out; ++r) {
-        const uint8_t* rp = ptr + r * full_cols * elem_bytes;
+        size_t source_row = (2 * r + 1) * full_rows / (2 * rows_out);
+        const uint8_t* rp = ptr + source_row * full_cols * elem_bytes;
         float* dst = out_mat.data() + r * cols_out;
-        for (size_t c = 0; c < cols_out; ++c) {
+        for (size_t j = 0; j < cols_out; ++j) {
+            size_t c = columns[j];
             float v = 0.0f;
             if (td.dtype == LogicalDType::BF16) {
                 uint16_t u16 = static_cast<uint16_t>(rp[2 * c]) | (static_cast<uint16_t>(rp[2 * c + 1]) << 8);
@@ -141,7 +146,7 @@ void decode_f32_sample(
                 non_finite_cnt++;
                 v = 0.0f;
             }
-            dst[c] = v;
+            dst[j] = v;
         }
     }
     if (evict_pages) {
@@ -209,13 +214,15 @@ double eval_rtn_group64_sqnr_db(
     size_t rows,
     size_t cols,
     int bits,
-    const float* awq_col_scales = nullptr) {
+    const float* awq_col_scales = nullptr,
+    std::vector<uint8_t>* indices = nullptr) {
     if (rows == 0 || cols == 0) return 99.0;
 
     float qmax = static_cast<float>(1 << (bits - 1)) - 0.5f;
     double sig_sq = 0.0;
     double err_sq = 0.0;
     float scaled[64];
+    if (indices) indices->assign(rows * cols, 0);
 
     for (size_t r = 0; r < rows; ++r) {
         const float* rp = mat + r * cols;
@@ -234,7 +241,9 @@ double eval_rtn_group64_sqnr_db(
             for (size_t j = 0; j < glen; ++j) {
                 float cs = awq_col_scales ? awq_col_scales[c0 + j] : 1.0f;
                 float orig = rp[c0 + j];
-                float q = std::clamp(std::round(scaled[j] * inv_step - 0.5f) + 0.5f, -qmax, qmax) * step * cs;
+                float level = std::clamp(std::round(scaled[j] * inv_step - 0.5f) + 0.5f, -qmax, qmax);
+                if (indices && std::isfinite(level)) (*indices)[r * cols + c0 + j] = static_cast<uint8_t>(level + qmax);
+                float q = level * step * cs;
                 double diff = static_cast<double>(orig) - static_cast<double>(q);
                 sig_sq += static_cast<double>(orig) * static_cast<double>(orig);
                 err_sq += diff * diff;
@@ -626,7 +635,18 @@ void eval_randomized_svd32(
     sqnr2_svd32_gsq_db_out = std::clamp(full_sample_gsq2_db + svd_gain_db, -20.0, 99.0);
 }
 
+constexpr int kRtnWidths[] = {2, 3, 4, 5, 6, 8};
+
+struct RtnMeasurement {
+    double sqnr = 99.0;
+    double channel_scaled = 99.0;
+    double entropy = 0.0;
+    size_t fse_bytes = 0;
+};
+
 struct PerTensorP8Obs {
+    std::array<RtnMeasurement, 9> rtn{};
+    double sqnr4_rotated = 99.0;
     uint64_t elems = 0;
     uint64_t non_finite = 0;
     bool has_signal = false;
@@ -791,19 +811,34 @@ P8QuantAdvisorResult run_probe_p8(
         }
 
         // Empirical SQNRs across bit-widths & families (identical row-aligned coverage across all methods!)
-        o.sqnr2_rtn = eval_rtn_group64_sqnr_db(mat.data(), rows, cols, 2, nullptr);
-        o.sqnr2_awq = awq_scales.empty()
-                          ? o.sqnr2_rtn
-                          : eval_rtn_group64_sqnr_db(mat.data(), rows, cols, 2, awq_scales.data());
+        std::vector<uint8_t> indices;
+        for (int bits : kRtnWidths) {
+            auto& rate = o.rtn[bits];
+            rate.sqnr = eval_rtn_group64_sqnr_db(mat.data(), rows, cols, bits, nullptr, &indices);
+            rate.channel_scaled = awq_scales.empty() ? rate.sqnr :
+                eval_rtn_group64_sqnr_db(mat.data(), rows, cols, bits, awq_scales.data());
+            size_t hist[256] = {};
+            for (auto code : indices) ++hist[code];
+            for (auto count : hist) {
+                if (!count) continue;
+                double p = static_cast<double>(count) / indices.size();
+                rate.entropy -= p * std::log2(p);
+            }
+            rate.fse_bytes = measured_fse_bytes(indices);
+        }
+        o.sqnr2_rtn = o.rtn[2].sqnr;
+        o.sqnr2_awq = o.rtn[2].channel_scaled;
         o.sqnr2_gsq = eval_nonuniform_gsq_group64_sqnr_db(mat.data(), rows, cols, 2);
         o.sqnr2_stq = wht.empty() ? o.sqnr2_gsq : eval_nonuniform_gsq_group64_sqnr_db(wht.data(), rows, cols, 2);
 
-        o.sqnr3_rtn = eval_rtn_group64_sqnr_db(mat.data(), rows, cols, 3, nullptr);
+        o.sqnr3_rtn = o.rtn[3].sqnr;
         o.sqnr3_gsq = eval_nonuniform_gsq_group64_sqnr_db(mat.data(), rows, cols, 3);
         o.sqnr3_stq = wht.empty() ? o.sqnr3_gsq : eval_nonuniform_gsq_group64_sqnr_db(wht.data(), rows, cols, 3);
 
-        o.sqnr4_rtn = eval_rtn_group64_sqnr_db(mat.data(), rows, cols, 4, nullptr);
+        o.sqnr4_rtn = o.rtn[4].sqnr;
         o.sqnr4_gsq = eval_nonuniform_gsq_group64_sqnr_db(mat.data(), rows, cols, 4);
+
+        o.sqnr4_rotated = eval_nonuniform_gsq_group64_sqnr_db(wht.data(), rows, cols, 4);
 
         size_t full_r = td.rows > 0 ? static_cast<size_t>(td.rows) : rows;
         size_t full_c = td.cols > 0 ? static_cast<size_t>(td.cols) : cols;
@@ -813,6 +848,7 @@ P8QuantAdvisorResult run_probe_p8(
     });
 
     double signal_cnt = 0.0;
+    double signal_elements = 0.0;
     for (const auto& o : obs) {
         if (o.elems == 0) continue;
         out.evaluated_tensors++;
@@ -820,6 +856,15 @@ P8QuantAdvisorResult run_probe_p8(
         out.non_finite_count += o.non_finite;
         if (!o.has_signal) continue;
         signal_cnt += 1.0;
+        signal_elements += o.elems;
+        for (int bits : kRtnWidths) {
+            auto key = std::to_string(bits);
+            out.rtn_sqnr_db[key] += o.rtn[bits].sqnr;
+            out.channel_scaled_sqnr_db[key] += o.rtn[bits].channel_scaled;
+            out.rtn_index_h0_bpw[key] += o.rtn[bits].entropy * o.elems;
+            out.rtn_fse_index_bpw[key] += 8.0 * o.rtn[bits].fse_bytes;
+        }
+        out.sqnr4_rotated_db += o.sqnr4_rotated;
         out.rms_mean += o.rms;
         out.mu_raw_mean += o.mu_raw;
         out.mu_raw_max = std::max(out.mu_raw_max, o.mu_raw);
@@ -848,6 +893,14 @@ P8QuantAdvisorResult run_probe_p8(
 
     if (signal_cnt > 0.0) {
         double inv = 1.0 / signal_cnt;
+        for (int bits : kRtnWidths) {
+            auto key = std::to_string(bits);
+            out.rtn_sqnr_db[key] *= inv;
+            out.channel_scaled_sqnr_db[key] *= inv;
+            out.rtn_index_h0_bpw[key] /= signal_elements;
+            out.rtn_fse_index_bpw[key] /= signal_elements;
+        }
+        out.sqnr4_rotated_db *= inv;
         out.rms_mean *= inv;
         out.mu_raw_mean *= inv;
         out.mu_wht64_mean *= inv;
@@ -873,7 +926,7 @@ P8QuantAdvisorResult run_probe_p8(
         // Every sampled tensor in the group was identically zero
         out.sqnr2_rtn_db = out.sqnr2_awq_db = out.sqnr2_gsq_db = out.sqnr2_stq_db = out.sqnr2_svd32_db = 99.0;
         out.sqnr3_rtn_db = out.sqnr3_gsq_db = out.sqnr3_stq_db = 99.0;
-        out.sqnr4_rtn_db = out.sqnr4_gsq_db = 99.0;
+        out.sqnr4_rtn_db = out.sqnr4_gsq_db = out.sqnr4_rotated_db = 99.0;
         out.recommended_method = "Lossless Zero/RLE";
         out.rationale = "All sampled weights are zero.";
         return out;

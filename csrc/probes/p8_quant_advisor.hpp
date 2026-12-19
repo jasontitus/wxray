@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,11 @@ struct P8QuantAdvisorResult {
 
     double sqnr4_rtn_db = 0.0;
     double sqnr4_gsq_db = 0.0;
+    double sqnr4_rotated_db = 0.0;
+    std::map<std::string, double> channel_scaled_sqnr_db;
+    std::map<std::string, double> rtn_sqnr_db;
+    std::map<std::string, double> rtn_index_h0_bpw;
+    std::map<std::string, double> rtn_fse_index_bpw;
 
     std::string recommended_method;
     std::string rationale;

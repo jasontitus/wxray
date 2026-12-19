@@ -1,5 +1,6 @@
 #include "probes/probes.hpp"
 #include "core/thread_pool.hpp"
+#include "sim/sim_engine.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -155,6 +156,8 @@ struct PerTensorAccum {
     double h0_bpw = 0.0;
     std::array<uint64_t, 7> oob_escapes{};     // K = 2, 4, 8, 16, 32, 64, 128
     std::array<uint64_t, 7> inband_escapes{};  // K = 1, 3, 7, 15, 31, 63, 127
+    uint64_t tile_elems = 0;
+    uint64_t fp32_neg_zero = 0, fp32_nan = 0, fp32_subnormal = 0;
     uint64_t tile128_oob2_esc = 0;
     uint64_t tile1024_oob2_esc = 0;
     uint64_t simd32_warps_k4 = 0;
@@ -166,6 +169,8 @@ struct PerTensorAccum {
     std::array<uint64_t, 16> one_ones_sum{};
     std::array<uint64_t, 256> byte_hi_hist{};
     std::array<uint64_t, 256> byte_lo_hist{};
+    std::array<uint64_t, 256> low0{}, low1{};
+    std::array<uint64_t, 2> exp_escapes{};
 };
 
 void compute_bitplane_runs_sample(
@@ -173,7 +178,7 @@ void compute_bitplane_runs_sample(
     size_t byte_len,
     uint32_t bit_width,
     PerTensorAccum& acc) {
-    // Sample up to first 65536 elements per tensor for fast bitplane RLE measurement
+    // The caller supplies a bounded sample of contiguous runs.
     size_t max_elems = 65536;
     if (bit_width == 8) {
         size_t n = std::min(byte_len, max_elems);
@@ -371,7 +376,7 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
         acc.unaligned_16k = (td.byte_offset % kApplePage) != 0;
         acc.hist.assign(n_bins, 0);
 
-        auto view = MmapArena::instance().acquire(td.shard_path, td.byte_offset, td.byte_length, true);
+        TensorSample view(td, td.sample_cap);
         const uint8_t* ptr = view.data();
         size_t blen = view.size();
 
@@ -396,8 +401,10 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             uint64_t h256[256];
             histogram_u8_fast(ptr, blen, h256);
             for (size_t b = 0; b < 256; ++b) acc.hist[b] = h256[b];
-            acc.tile128_oob2_esc = tiled_oob2_escapes_u8(ptr, std::min<size_t>(blen, 262144), 128);
-            acc.tile1024_oob2_esc = tiled_oob2_escapes_u8(ptr, std::min<size_t>(blen, 262144), 1024);
+            TensorSample tiles(td, 262144, 1024);
+            acc.tile_elems = tiles.size();
+            acc.tile128_oob2_esc = tiled_oob2_escapes_u8(tiles.data(), tiles.size(), 128);
+            acc.tile1024_oob2_esc = tiled_oob2_escapes_u8(tiles.data(), tiles.size(), 1024);
         } else if (W == 16) {
             acc.num_elems = blen / 2;
             histogram_u16_fast(ptr, blen, acc.hist);
@@ -413,14 +420,39 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             acc.num_elems = blen / 4;
             const auto* u32p = reinterpret_cast<const uint32_t*>(ptr);
             for (size_t i = 0; i < acc.num_elems; ++i) {
-                uint16_t hi = static_cast<uint16_t>(u32p[i] >> 16);
+                uint32_t word = u32p[i];
+                uint16_t hi = static_cast<uint16_t>(word >> 16);
+                if (dt == LogicalDType::FP32) {
+                    uint32_t mag = word & 0x7FFFFFFF;
+                    acc.fp32_neg_zero += word == 0x80000000;
+                    acc.fp32_nan += mag > 0x7F800000;
+                    acc.fp32_subnormal += mag && mag < 0x00800000;
+                }
+                acc.low0[ptr[4 * i]]++;
+                acc.low1[ptr[4 * i + 1]]++;
                 acc.hist[hi]++;
                 acc.byte_lo_hist[hi & 0xFF]++;
                 acc.byte_hi_hist[(hi >> 8) & 0xFF]++;
             }
         }
 
-        compute_bitplane_runs_sample(ptr, blen, eff_W, acc);
+        if (dt == LogicalDType::BF16 || dt == LogicalDType::FP32) {
+            std::array<uint64_t, 256> counts{};
+            for (size_t v = 0; v < acc.hist.size(); ++v) counts[(v >> 7) & 255] += acc.hist[v];
+            std::partial_sort(counts.begin(), counts.begin() + 16, counts.end(), std::greater<>());
+            for (unsigned bits : {3, 4}) {
+                acc.exp_escapes[bits - 3] = acc.num_elems -
+                    std::accumulate(counts.begin(), counts.begin() + (1 << bits), uint64_t{0});
+            }
+        }
+        TensorSample runs(td, 65536 * W / 8);
+        if (W == 32) {
+            std::vector<uint16_t> high(runs.size() / 4);
+            for (size_t i = 0; i < high.size(); ++i) std::memcpy(&high[i], runs.data() + 4 * i + 2, 2);
+            compute_bitplane_runs_sample(reinterpret_cast<const uint8_t*>(high.data()), high.size() * 2, 16, acc);
+        } else {
+            compute_bitplane_runs_sample(runs.data(), runs.size(), eff_W, acc);
+        }
 
         // Sort symbol counts descending
         std::vector<std::pair<uint64_t, uint32_t>> sorted_syms;
@@ -469,7 +501,7 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
     uint64_t total_elems = 0;
     double weighted_tensor_h0 = 0.0;
     std::array<uint64_t, 16> z_runs{}, o_runs{}, z_sum{}, o_sum{};
-    std::array<uint64_t, 256> glob_hi{}, glob_lo{};
+    std::array<uint64_t, 256> glob_hi{}, glob_lo{}, low0{}, low1{};
 
     std::vector<uint32_t> active_vec;
     active_vec.reserve(accs.size());
@@ -488,6 +520,7 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
 
     for (const auto& acc : accs) {
         total_elems += acc.num_elems;
+        out.p1.evaluated_bytes += acc.num_elems * W / 8;
         weighted_tensor_h0 += acc.h0_bpw * static_cast<double>(acc.num_elems);
         for (size_t v = 0; v < n_bins; ++v) global_hist[v] += acc.hist[v];
         for (size_t b = 0; b < eff_W; ++b) {
@@ -498,6 +531,8 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
         }
         if (eff_W == 16) {
             for (size_t b = 0; b < 256; ++b) {
+                low0[b] += acc.low0[b];
+                low1[b] += acc.low1[b];
                 glob_hi[b] += acc.byte_hi_hist[b];
                 glob_lo[b] += acc.byte_lo_hist[b];
             }
@@ -512,7 +547,7 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
         if (acc.unaligned_16k) unaligned_count++;
 
         if (W == 8) {
-            tile_sample_elems += std::min<uint64_t>(acc.byte_len, 262144);
+            tile_sample_elems += acc.tile_elems;
             tile128_esc_sum += acc.tile128_oob2_esc;
             tile1024_esc_sum += acc.tile1024_oob2_esc;
             total_simd32_warps += acc.simd32_warps_k4;
@@ -644,7 +679,34 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
         }
     }
 
+    if (W == 32 && total_elems) {
+        double h0 = shannon_entropy_from_counts(low0.data(), 256, total_elems);
+        double h1 = shannon_entropy_from_counts(low1.data(), 256, total_elems);
+        out.p1.byte_plane_h0_bits.insert(out.p1.byte_plane_h0_bits.begin(), {h0, h1});
+        if (dt == LogicalDType::FP32) out.p1.mantissa_entropy_bits += h0 + h1;
+    }
+
     // --- Populate P2 ---
+    if (total_elems && (dt == LogicalDType::FP32 || dt == LogicalDType::FP16)) {
+        auto append_constant = [&](const auto& hist) {
+            auto it = std::find(hist.begin(), hist.end(), total_elems);
+            if (it == hist.end()) return false;
+            out.p2.constant_low_bytes.push_back(static_cast<uint32_t>(it - hist.begin()));
+            return true;
+        };
+        if (dt == LogicalDType::FP16) append_constant(glob_lo);
+        else if (append_constant(low0)) append_constant(low1);
+    }
+    if (total_elems && (dt == LogicalDType::BF16 || dt == LogicalDType::FP32)) {
+        size_t width = W / 8 - out.p2.constant_low_bytes.size();
+        for (unsigned bits : {3, 4}) {
+            uint64_t bytes = 0;
+            for (const auto& acc : accs) {
+                if (acc.num_elems) bytes += exponent_lut_bytes(acc.num_elems, width, bits, acc.exp_escapes[bits - 3]);
+            }
+            out.p1.exponent_lut_bpw.push_back(8.0 * bytes / total_elems);
+        }
+    }
     out.p2.symbol_space = static_cast<uint32_t>(n_bins);
     bool seen_any = false;
     uint32_t gmin = 0, gmax = 0, g_active = 0;
@@ -699,7 +761,13 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
         for (uint32_t m = 1; m < 8; ++m) {
             out.p2.subnormal_count += global_hist[m] + global_hist[0x80 | m];
         }
-    } else if (dt == LogicalDType::BF16 || dt == LogicalDType::FP32) {
+    } else if (dt == LogicalDType::FP32) {
+        for (const auto& acc : accs) {
+            out.p2.neg_zero_count += acc.fp32_neg_zero;
+            out.p2.nan_count += acc.fp32_nan;
+            out.p2.subnormal_count += acc.fp32_subnormal;
+        }
+    } else if (dt == LogicalDType::BF16) {
         out.p2.neg_zero_count = global_hist[0x8000];
         for (size_t v = 0; v < 65536; ++v) {
             if (!global_hist[v]) continue;

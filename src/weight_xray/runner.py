@@ -12,6 +12,22 @@ from weight_xray.diagnostics import synthesize_group_diagnosis
 from weight_xray.sim_dsl import tensor_meta_to_native_dict
 
 
+def find_duplicate_tensors(catalog: CheckpointCatalog) -> list[dict[str, Any]]:
+    """Compare compatible payloads byte-for-byte. Do not assume they can share runtime storage."""
+    buckets: dict[tuple, list[TensorMeta]] = {}
+    for t in catalog.tensors:
+        key = (t.raw_dtype, t.logical_dtype, t.shape, t.byte_length)
+        buckets.setdefault(key, []).append(t)
+    duplicates = []
+    for tensors in buckets.values():
+        if len(tensors) < 2:
+            continue
+        matches = _wxray_core.duplicate_payloads([tensor_meta_to_native_dict(t) for t in tensors])
+        for name, original in matches.items():
+            duplicates.append({"name": name, "identical_to": original, "bytes": tensors[0].byte_length})
+    return duplicates
+
+
 def _prepare_native_descriptors(
     tensors: list[TensorMeta],
     scratch_dir: Path | None = None,
@@ -30,15 +46,8 @@ def _prepare_native_descriptors(
         out_descs: list[dict[str, Any]] = []
         for t in tensors:
             d = tensor_meta_to_native_dict(t)
-            if (not full) and t.byte_length > max_sample_slab:
-                row_bytes = max(1, t.byte_length // max(1, t.rows))
-                if row_bytes <= max_sample_slab:
-                    keep_rows = max(1, max_sample_slab // row_bytes)
-                    d["rows"] = keep_rows
-                    d["byte_length"] = keep_rows * row_bytes
-                else:
-                    d["rows"] = 1
-                    d["byte_length"] = max_sample_slab
+            if not full:
+                d["sample_cap"] = max_sample_slab
             out_descs.append(d)
         return out_descs, []
 
@@ -50,9 +59,19 @@ def _prepare_native_descriptors(
 
     for idx, t in enumerate(tensors):
         with open(t.shard_path, "rb") as f:
-            f.seek(t.byte_offset)
-            # Limit de-interleave materialization to 4 MB per GGUF tensor in sample sweeps
-            raw = f.read(min(t.byte_length, 4 * 1024 * 1024))
+            # Gather complete GGUF blocks so the weight and scale streams stay paired.
+            block = {"gguf_q4_0": 18, "gguf_mxfp4": 17, "gguf_q8_0": 34, "gguf_tq2_0": 66}.get(t.logical_dtype, 1)
+            cap = 4 * 1024 * 1024
+            if t.byte_length <= cap:
+                f.seek(t.byte_offset)
+                raw = f.read(t.byte_length)
+            else:
+                span = (cap // 256 // block) * block
+                runs = t.byte_length // span
+                raw = bytearray()
+                for i in range(256):
+                    f.seek(t.byte_offset + ((2 * i + 1) * runs // 512) * span)
+                    raw.extend(f.read(span))
 
         if t.logical_dtype == "gguf_q4_0":
             # 18-byte block: 2B fp16 scale + 16B packed 4-bit quants (32 weights)
@@ -260,13 +279,13 @@ def analyze_equivalence_group(
         )
         chunks = p7_chunks or ["16k", "expert"]
         filters = p7_filters or ["raw", "field_split", "byte_shuffle", "bitshuffle", "col_xor"]
-        codecs = list(p7_codecs) if p7_codecs else ["lz4", "lzbitmap", "lzfse", "huf0", "turbopfor", "zstd1", "zstd3", "zstd19"]
+        codecs = list(p7_codecs) if p7_codecs else ["lz4", "lzbitmap", "lzfse", "huf0", "fse", "turbopfor", "zstd1", "zstd3", "zstd19"]
         if grp.logical_dtype in ("uint2", "gguf_tq2_0"):
             for tc in ("trit_pack5", "trit_huf0"):
                 if tc not in codecs:
                     codecs.append(tc)
         dicts = p7_dicts or ["none", "layer_zdict", "consensus_prefix", "layer_shared_table"]
-        max_eval = (1 * 1024 * 1024) if not full else (16 * 1024 * 1024)
+        max_eval = (16 if full else 4) * 1024 * 1024
         p7_res = [
             dict(r)
             for r in _wxray_core.run_p7(
@@ -276,14 +295,33 @@ def analyze_equivalence_group(
         probes_out["p7_codec_all"] = p7_res
         pareto = [r for r in p7_res if r.get("is_pareto")]
         if p7_res:
-            best_ratio = max(p7_res, key=lambda r: float(r["ratio"]))
-            if best_ratio not in pareto:
-                pareto.append(best_ratio)
+            for best in (max(p7_res, key=lambda r: float(r["ratio"])), _best_fast_codec(p7_res)):
+                if best and best not in pareto:
+                    pareto.append(best)
         probes_out["p7_codec_pareto"] = pareto if pareto else p7_res[:8]
 
     if "P8" in enabled_probes:
         probes_out["p8_quant_advisor"] = dict(_wxray_core.run_p8(primary_descs, seed, num_threads, True))
 
+    p8_elements = probes_out.get("p8_quant_advisor", {}).get("evaluated_elements", 0)
+    layers = sorted({t.layer_idx for t in sampled if t.layer_idx >= 0})
+    coverage = {
+        "sampled_tensors": len(sampled),
+        "sampled_layers": layers,
+        "group_bytes": grp.total_bytes,
+        "statistics_bytes": int(r123["p1_bitplanes"]["evaluated_bytes"]) if need_p123 else 0,
+        "p8_elements": p8_elements,
+        "p8_bytes": int(p8_elements * _dtype_physical_bits(grp.logical_dtype) / 8),
+        "p8_layers": layers if p8_elements else [],
+    }
+    if "P7" in enabled_probes:
+        fast = _best_fast_codec(p7_res)
+        if p7_res:
+            best = max(p7_res, key=lambda r: r["ratio"])
+            coverage.update(p7_best_bytes=best["raw_bytes"], p7_best_layers=best["sampled_layers"])
+        if fast:
+            coverage.update(p7_bytes=fast["raw_bytes"], p7_layers=fast["sampled_layers"])
+    probes_out["coverage"] = coverage
     diagnosis = synthesize_group_diagnosis(grp.total_bytes, grp.logical_dtype, probes_out)
     return probes_out, diagnosis
 
@@ -298,6 +336,11 @@ def _dtype_physical_bits(logical_dtype: str) -> float:
     if logical_dtype in ("fp32", "int32", "uint32"):
         return 32.0
     return 8.0
+
+
+def _best_fast_codec(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    archival = {"zstd12", "zstd19", "zstd_long27", "zstd19_long"}
+    return max((row for row in rows if row["codec"] not in archival), key=lambda row: row["ratio"], default=None)
 
 
 def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, Any]) -> dict[str, Any]:
@@ -354,20 +397,17 @@ def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, A
             best_simd_bpw = bm_bpw
             simd_mech = "bimodal 3b/4b block32"
 
-    # 3. Full-resolution BF16 (16-bit) & FP32 (32-bit): ZipNN-style 8-bit exponent split + branchless 3b/4b OOB LUT
-    if grp.logical_dtype in ("bf16", "fp32") and p1:
-        exp_h0 = float(p1.get("exponent_entropy_bits", 8.0))
-        mant_raw_bits = phys_bw - 8.0
-        if exp_h0 <= 2.9:
-            cand_bpw = mant_raw_bits + max(exp_h0 + 0.45, 3.15)
-            if cand_bpw < best_simd_bpw:
-                best_simd_bpw = cand_bpw
-                simd_mech = f"{grp.logical_dtype.upper()} exp-split + 3b OOB LUT"
-        elif exp_h0 <= 4.0:
-            cand_bpw = mant_raw_bits + max(exp_h0 + 0.45, 4.15)
-            if cand_bpw < best_simd_bpw:
-                best_simd_bpw = cand_bpw
-                simd_mech = f"{grp.logical_dtype.upper()} exp-split + 4b OOB LUT"
+    # P1 measures the same per-tensor exponent LUT and aligned sidecar as sim.
+    low = p2.get("constant_low_bytes", [])
+    label = grp.logical_dtype.upper()
+    if low:
+        label = "FP32 to BF16" if low == [0, 0] else f"{label} strip {len(low)} constant byte(s)"
+        best_simd_bpw = phys_bw - 8 * len(low)
+        simd_mech = label
+    for bits, bpw in enumerate(p1.get("exponent_lut_bpw", []), start=3):
+        if 0 < bpw < best_simd_bpw:
+            best_simd_bpw = bpw
+            simd_mech = f"{label} exp-split + {bits}b OOB LUT"
 
     if best_simd_bpw >= phys_bw * 0.99:
         best_simd_bpw = phys_bw
@@ -379,9 +419,8 @@ def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, A
     simd_after_bytes = min(raw_bytes, int(round(raw_bytes * (s_share + w_share * (best_simd_bpw / max(1.0, phys_bw))))))
 
     # Fast off-the-shelf P7 codecs (excluding slow archival zstd12/19)
-    fast_p7 = [r for r in p7 if str(r.get("codec")) not in ("zstd12", "zstd19", "zstd_long27")]
-    if fast_p7:
-        best_fast = max(fast_p7, key=lambda r: float(r["ratio"]))
+    best_fast = _best_fast_codec(p7)
+    if best_fast:
         fast_ratio = max(1.0, float(best_fast["ratio"]))
         fast_after_bytes = int(round(raw_bytes * (s_share + w_share / fast_ratio)))
         dict_s = "" if best_fast["dict"] == "none" else f"+{best_fast['dict']}"
@@ -397,9 +436,9 @@ def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, A
         ceil_bytes = min(ceil_bytes, int(round(raw_bytes * (s_share + w_share / max_r))))
     if p3:
         h0 = float(p3.get("global_h0_bpw", phys_bw))
-        if phys_bw == 32.0 and p1.get("exponent_entropy_bits"):
-            # p3 samples upper 16 BF16 bits on FP32; lower 16 mantissa bits carry ~16b
-            h0 = min(32.0, h0 + 16.0)
+        if phys_bw == 32.0:
+            planes = p1.get("byte_plane_h0_bits", [])
+            h0 = min(32.0, h0 + (sum(planes[:2]) if len(planes) == 4 else 16.0))
         if 0.0 < h0 < phys_bw:
             ceil_bytes = min(ceil_bytes, int(round(raw_bytes * (s_share + w_share * (h0 / phys_bw)))))
 
@@ -416,6 +455,15 @@ def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, A
         "ceiling_after_bytes": ceil_bytes,
         "ceiling_saved_bytes": max(0, raw_bytes - ceil_bytes),
     }
+
+
+def summarize_coverage(groups: list[dict[str, Any]]) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    for key in ("statistics_bytes", "p7_bytes", "p7_best_bytes", "p8_bytes", "p8_elements"):
+        summary[key] = sum(group.get(key, 0) for group in groups)
+    for key in ("sampled_layers", "p7_layers", "p7_best_layers", "p8_layers"):
+        summary[key] = sorted({layer for group in groups for layer in group.get(key, [])})
+    return summary
 
 
 def compute_checkpoint_ram_rollup(
@@ -436,9 +484,11 @@ def compute_checkpoint_ram_rollup(
         fast_sum += int(est["fast_codec_after_bytes"])
         ceil_sum += int(est["ceiling_after_bytes"])
 
+    coverage = [p.get("coverage", {}) for _, p, _ in group_results]
     base = max(1, total_ckpt_bytes)
     return {
         "before_bytes": total_ckpt_bytes,
+        "coverage": summarize_coverage(coverage),
         "unmatched_raw_bytes": unmatched_raw,
         "in_ram_simd_after_bytes": simd_sum,
         "in_ram_simd_saved_bytes": max(0, total_ckpt_bytes - simd_sum),

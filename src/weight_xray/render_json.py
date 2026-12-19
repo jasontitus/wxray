@@ -33,6 +33,8 @@ def build_json_document(
         formatted_probes: dict[str, Any] = {}
         if p1 is not None:
             formatted_probes["p1_bitplanes"] = {
+                "physical_bit_width": p1["physical_bit_width"],
+                "exponent_lut_bpw": p1["exponent_lut_bpw"],
                 "bit_width": p1["bit_width"],
                 "plane_one_prob": [round(float(x), 4) for x in p1["plane_one_prob"]],
                 "plane_entropy": [round(float(x), 4) for x in p1["plane_entropy"]],
@@ -47,6 +49,7 @@ def build_json_document(
             }
         if p2 is not None:
             formatted_probes["p2_support"] = {
+                "constant_low_bytes": p2["constant_low_bytes"],
                 "global_min": p2["global_min"],
                 "global_max": p2["global_max"],
                 "active_codepoints_global": p2["active_codepoints_global"],
@@ -116,6 +119,10 @@ def build_json_document(
         if p7 is not None:
             formatted_probes["p7_codec_pareto"] = [
                 {
+                    "raw_bytes": r["raw_bytes"],
+                    "compressed_bytes": r["compressed_bytes"],
+                    "shared_dict_bytes": r["shared_dict_bytes"],
+                    "sampled_layers": r["sampled_layers"],
                     "chunk": r["chunk"],
                     "filter": r["filter"],
                     "codec": r["codec"],
@@ -146,7 +153,10 @@ def build_json_document(
                 "tensor_count": grp.tensor_count,
                 "total_bytes": grp.total_bytes,
                 "pct_checkpoint_bytes": round(100.0 * grp.total_bytes / total_ckpt_bytes, 2),
+                "coverage": probes.get("coverage", {}),
                 "size_before_after": {
+                    "simd_mechanism": fp["simd_mechanism"],
+                    "fast_codec_mechanism": fp["fast_codec_mechanism"],
                     "group_before_bytes": fp["before_bytes"],
                     "group_in_ram_simd_after_bytes": fp["simd_after_bytes"],
                     "group_fast_codec_after_bytes": fp["fast_codec_after_bytes"],

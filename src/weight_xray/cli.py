@@ -10,7 +10,7 @@ import typer
 from weight_xray.catalog import load_checkpoint_catalog
 from weight_xray.render_json import build_json_document, render_json_string
 from weight_xray.render_xray import _fmt_bytes, render_xray_digest
-from weight_xray.runner import analyze_equivalence_group, estimate_opportunity_bytes
+from weight_xray.runner import analyze_equivalence_group, estimate_opportunity_bytes, find_duplicate_tensors
 from weight_xray.sim_dsl import execute_sim_pipeline
 
 app = typer.Typer(
@@ -36,7 +36,7 @@ def _emit_output(text: str, output_path: Path | None) -> None:
 @app.command("scan")
 def cmd_scan(
     checkpoint_path: Path = typer.Argument(..., help="Path to .safetensors, shard dir, MLX dir, or .gguf"),
-    sample: bool = typer.Option(True, "--sample/--no-sample", help="Fast deterministic stratified sample (<3s)"),
+    sample: bool = typer.Option(True, "--sample/--no-sample", help="Deterministic stratified sample"),
     full: bool = typer.Option(False, "--full", help="Full checkpoint sweep"),
     seed: int = typer.Option(1017, "--seed", help="Deterministic sampling seed"),
     fmt: str = typer.Option("xray", "--format", "-f", help="Output format: xray | json"),
@@ -54,7 +54,7 @@ def cmd_scan(
     for grp in catalog.groups:
         is_minor = (not run_full) and (grp.total_bytes < minor_cutoff) and (len(catalog.groups) > 8)
         probes_set = {"P1", "P2", "P3"} if is_minor else {"P1", "P2", "P3", "P4", "P5", "P6", "P7"}
-        scan_codecs = ["lz4", "lzbitmap", "huf0", "zstd19"] if run_full else ["lz4", "lzbitmap", "huf0", "zstd3"]
+        scan_codecs = ["lz4", "lzbitmap", "huf0", "fse", "zstd19"] if run_full else ["lz4", "lzbitmap", "huf0", "fse", "zstd3"]
         probes, diag = analyze_equivalence_group(
             catalog,
             grp,
@@ -74,12 +74,17 @@ def cmd_scan(
 
     scored_results.sort(key=lambda item: (-item[0], -item[1].total_bytes))
     ordered = [(grp, probes, diag) for _, grp, probes, diag in scored_results]
+    duplicates = find_duplicate_tensors(catalog)
 
     if fmt.lower() == "json":
         doc = build_json_document(catalog, ordered, mode="full" if run_full else "sample")
+        doc["checkpoint"]["duplicate_tensors"] = duplicates
         _emit_output(render_json_string(doc), output)
     else:
-        _emit_output(render_xray_digest(catalog, ordered, disk_bw_gbps=disk_bw_gbps, max_tokens=max_tokens), output)
+        digest = render_xray_digest(
+            catalog, ordered, disk_bw_gbps=disk_bw_gbps, max_tokens=max_tokens, duplicates=duplicates
+        )
+        _emit_output(digest, output)
 
 
 @app.command("inspect")
@@ -137,7 +142,7 @@ def cmd_codecs(
         "raw,field_split,byte_shuffle,bitshuffle,col_xor", "--filters", help="Comma-separated SIMD pre-filters"
     ),
     codecs: str = typer.Option(
-        "lz4,lzbitmap,lzfse,huf0,turbopfor,zstd1,zstd3,zstd19", "--codecs", help="Comma-separated codecs"
+        "lz4,lzbitmap,lzfse,huf0,fse,turbopfor,zstd1,zstd3,zstd19", "--codecs", help="Comma-separated codecs"
     ),
     with_dict: str = typer.Option(
         "none,layer_zdict,consensus_prefix,layer_shared_table", "--with-dict", help="Dictionary modes"
@@ -363,6 +368,9 @@ def cmd_advise(
     seed: int = typer.Option(1017, "--seed", help="Deterministic sampling seed"),
     fmt: str = typer.Option("xray", "--format", "-f", help="Output format: xray | json"),
     output: Path | None = typer.Option(None, "--output", "-o", help="Optional file path to save output"),
+    allow_entropy_coding: bool = typer.Option(
+        False, "--allow-entropy-coding", help="Include variable-length FSE-coded RTN indices in the RAM plan"
+    ),
     max_units: int = typer.Option(16, "--max-units", help="Max allocation groups shown in xray digest"),
     threads: int = typer.Option(0, "--threads", help="Worker thread count (0 = auto P-cores)"),
 ) -> None:
@@ -384,6 +392,7 @@ def cmd_advise(
         full=full,
         seed=seed,
         num_threads=threads,
+        allow_entropy_coding=allow_entropy_coding,
     )
     if fmt.lower() == "json":
         _emit_output(render_json_string(rep), output)

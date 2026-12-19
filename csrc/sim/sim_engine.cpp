@@ -110,7 +110,7 @@ EncodedTensorPacket encode_lut_oob(const std::vector<uint8_t>& syms, const SimSt
 
     size_t n_subtiles = (N + subtile - 1) / subtile;
     // Header layout: [uint32 K][K bytes LUT][(n_subtiles + 1) * uint32 escape_offsets]
-    pkt.header.resize(4 + K + (n_subtiles + 1) * 4, 0);
+    pkt.header.resize(lut_header_bytes(K, n_subtiles), 0);
     std::memcpy(pkt.header.data(), &K, 4);
     std::memcpy(pkt.header.data() + 4, lut.data(), K);
     auto* sub_offsets = reinterpret_cast<uint32_t*>(pkt.header.data() + 4 + K);
@@ -161,7 +161,7 @@ EncodedTensorPacket encode_lut_oob(const std::vector<uint8_t>& syms, const SimSt
     pkt.escape_val_buf = std::move(esc_vals);
 
     if (st.escape_packing == "soa_aligned_16b") {
-        pkt.escape_buffer_bytes = align_up(pkt.escape_idx_buf.size(), 16) + align_up(pkt.escape_val_buf.size(), 16);
+        pkt.escape_buffer_bytes = lut_aligned_escape_bytes(pkt.escape_idx_buf.size(), pkt.escape_val_buf.size());
     } else if (st.escape_packing == "simd32_bitmask") {
         // 4-byte lane bitmask per dirty 32-lane warp + 1-bit warp header + packed values
         size_t n_warps = (N + 31) / 32;
@@ -438,7 +438,7 @@ EncodedTensorPacket encode_pfor_tiled(const std::vector<uint8_t>& syms, const Si
     pkt.escape_idx_buf.resize(exc_idx.size() * 2);
     if (!exc_idx.empty()) std::memcpy(pkt.escape_idx_buf.data(), exc_idx.data(), exc_idx.size() * 2);
     pkt.escape_val_buf = std::move(exc_val);
-    pkt.escape_buffer_bytes = align_up(pkt.escape_idx_buf.size(), 16) + align_up(pkt.escape_val_buf.size(), 16);
+    pkt.escape_buffer_bytes = lut_aligned_escape_bytes(pkt.escape_idx_buf.size(), pkt.escape_val_buf.size());
     return pkt;
 }
 
@@ -570,6 +570,20 @@ std::vector<uint8_t> decode_trit_pack5(const EncodedTensorPacket& pkt, size_t by
 }
 
 }  // namespace
+
+size_t lut_header_bytes(size_t entries, size_t subtiles) {
+    return 4 + entries + (subtiles + 1) * 4;
+}
+
+size_t lut_aligned_escape_bytes(size_t index_bytes, size_t value_bytes) {
+    return align_up(index_bytes, 16) + align_up(value_bytes, 16);
+}
+
+size_t exponent_lut_bytes(size_t elements, size_t element_bytes, unsigned bits, size_t escapes) {
+    size_t primary = (elements * bits + 7) / 8 + elements * (element_bytes - 1);
+    return align_up(primary + lut_header_bytes(1U << bits, (elements + 65535) / 65536)
+                    + lut_aligned_escape_bytes(escapes * 2, escapes), 128);
+}
 
 SimReport run_pipeline_simulation(
     const std::vector<TensorDescriptor>& tensors,

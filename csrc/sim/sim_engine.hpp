@@ -9,6 +9,11 @@
 
 namespace wxray {
 
+// Shared sizing for the simulator and histogram-based exponent estimates.
+size_t lut_header_bytes(size_t entries, size_t subtiles);
+size_t lut_aligned_escape_bytes(size_t index_bytes, size_t value_bytes);
+size_t exponent_lut_bytes(size_t elements, size_t element_bytes, unsigned bits, size_t escapes);
+
 struct SimStageSpec {
     std::string op;
     std::string wrap = "uint8";

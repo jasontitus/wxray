@@ -55,7 +55,7 @@ void extract_u8_symbols(const TensorDescriptor& td, std::vector<uint8_t>& out) {
     uint32_t W = logical_bit_width(td.dtype);
     size_t max_read = (W == 2) ? 131072 : ((W == 4) ? 262144 : ((W == 8) ? 524288 : ((W == 16) ? 1048576 : 2097152)));
     size_t read_len = std::min<size_t>(td.byte_length, max_read);
-    auto view = MmapArena::instance().acquire(td.shard_path, td.byte_offset, read_len, true);
+    TensorSample view(td, read_len);
     const uint8_t* ptr = view.data();
     size_t blen = view.size();
     if (W == 8) {
