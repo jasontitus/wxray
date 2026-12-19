@@ -1065,13 +1065,42 @@ struct PreparedCodecContext {
         if (filter == "byte_shuffle") planes = std::max<uint32_t>(1, bits / 8);
     }
 
-    void train_tables(const std::vector<std::vector<uint8_t>>& chunks) {
+    void train_zdict(const std::vector<std::vector<uint8_t>>& chunks,
+                     const std::vector<size_t>& indices) {
+        if (indices.size() < 4) return;
+        std::vector<uint8_t> samples;
+        std::vector<size_t> sizes;
+        size_t count = std::min<size_t>(indices.size(), 32);
+        for (size_t k = 0; k < count; ++k) {
+            const auto& chunk = chunks[indices[stratified_index(k, count, indices.size())]];
+            if (chunk.size() < 64) continue;
+            samples.insert(samples.end(), chunk.begin(), chunk.end());
+            sizes.push_back(chunk.size());
+        }
+        if (sizes.size() < 4 || samples.size() < 4096) return;
+        raw_dict_buf.resize(std::min<size_t>(32768, samples.size() / 2));
+        size_t dsz = ZDICT_trainFromBuffer(raw_dict_buf.data(), raw_dict_buf.size(),
+                                           samples.data(), sizes.data(), static_cast<unsigned>(sizes.size()));
+        if (ZDICT_isError(dsz) || !dsz) {
+            raw_dict_buf.clear();
+            return;
+        }
+        raw_dict_buf.resize(dsz);
+        cdict = ZSTD_createCDict(raw_dict_buf.data(), dsz, zstd_level);
+        ddict = ZSTD_createDDict(raw_dict_buf.data(), dsz);
+        if (!cdict || !ddict) throw std::runtime_error("Failed to prepare Zstd dictionary");
+    }
+
+    void train_tables(const std::vector<std::vector<uint8_t>>& chunks,
+                      const std::vector<size_t>& indices) {
+        if (indices.size() < 2) return;
         if (codec == "huf0") huf.resize(planes);
         else fse.resize(planes);
         for (size_t p = 0; p < planes; ++p) {
             unsigned counts[256] = {};
             size_t total = 0;
-            for (const auto& chunk : chunks) {
+            for (size_t i : indices) {
+                const auto& chunk = chunks[i];
                 size_t n = chunk.size() / planes;
                 for (size_t j = p * n; j < (p + 1) * n; ++j) counts[chunk[j]]++;
                 total += n;
@@ -1395,19 +1424,24 @@ ChunkCorpus build_chunk_corpus(
     std::map<std::pair<int32_t, int32_t>, size_t> bundles;
     uint64_t total = 0;
     for (const auto& td : tensors) total += td.byte_length;
+    const size_t elem_bytes = std::max<size_t>(1, elem_bits / 8);
+    max_bytes -= max_bytes % elem_bytes;
     if (!total || !max_bytes) return corp;
 
-    // Round cumulative shares, not independent quotas. When there are more
-    // tensors than slots this still selects across the entire group.
+    // Assign chunk slots to stratified positions in the virtual byte stream.
+    // This also varies the layers selected when there are more tensors than slots.
     const size_t unit = std::min(max_bytes, fixed_sz ? fixed_sz : size_t(256));
     const size_t slots = max_bytes / unit;
     uint64_t seen = 0;
     size_t assigned = 0;
     for (const auto& td : tensors) {
         seen += td.byte_length;
-        size_t end = static_cast<size_t>(std::round(static_cast<long double>(seen) * slots / total));
-        size_t budget = total <= max_bytes ? td.byte_length : (end - assigned) * unit;
-        assigned = end;
+        size_t budget = td.byte_length;
+        if (total > max_bytes) {
+            const size_t begin = assigned;
+            while (assigned < slots && stratified_index(assigned, slots, total) < seen) ++assigned;
+            budget = (assigned - begin) * unit;
+        }
         if (!budget || !td.byte_length) continue;
         size_t stride = stride_bytes_for(td);
         auto add_chunk = [&]() {
@@ -1421,7 +1455,7 @@ ChunkCorpus build_chunk_corpus(
             size_t count = (v.size() + fixed_sz - 1) / fixed_sz;
             size_t keep = std::min(count, (budget + fixed_sz - 1) / fixed_sz);
             for (size_t i = 0; i < keep; ++i) {
-                size_t off = ((2 * i + 1) * count / (2 * keep)) * fixed_sz;
+                size_t off = stratified_index(i, keep, count) * fixed_sz;
                 size_t take = std::min({fixed_sz, v.size() - off, budget});
                 auto idx = add_chunk();
                 corp.chunks[idx].assign(v.data() + off, v.data() + off + take);
@@ -1453,7 +1487,7 @@ ChunkCorpus build_chunk_corpus(
         size_t n_use = std::min<size_t>(corp.chunks.size(), 16);
         size_t selected[16];
         for (size_t i = 0; i < n_use; ++i) {
-            selected[i] = (2 * i + 1) * corp.chunks.size() / (2 * n_use);
+            selected[i] = stratified_index(i, n_use, corp.chunks.size());
             p_len = std::min(p_len, corp.chunks[selected[i]].size());
         }
         corp.consensus_prefix.resize(p_len, 0);
@@ -1556,35 +1590,9 @@ std::vector<CodecBenchmarkPoint> run_probe_p7(
                     ctx.dict_mode = dmode;
                     parse_zstd_codec(codec, ctx.zstd_level, ctx.zstd_long27);
 
-                    if (dmode == "layer_zdict") {
-                        if (filtered_chunks.size() < 4) continue;
-                        std::vector<uint8_t> concat_samples;
-                        std::vector<size_t> sample_sizes;
-                        size_t count = std::min<size_t>(filtered_chunks.size(), 32);
-                        for (size_t k = 0; k < count; ++k) {
-                            size_t i = (2 * k + 1) * filtered_chunks.size() / (2 * count);
-                            if (filtered_chunks[i].size() < 64) continue;
-                            concat_samples.insert(concat_samples.end(),
-                                                  filtered_chunks[i].begin(), filtered_chunks[i].end());
-                            sample_sizes.push_back(filtered_chunks[i].size());
-                        }
-                        if (sample_sizes.size() < 4 || concat_samples.size() < 4096) continue;
-                        size_t dict_cap = std::min<size_t>(32768, concat_samples.size() / 2);
-                        ctx.raw_dict_buf.resize(dict_cap);
-                        size_t dsz = ZDICT_trainFromBuffer(
-                            ctx.raw_dict_buf.data(), ctx.raw_dict_buf.size(),
-                            concat_samples.data(), sample_sizes.data(), static_cast<unsigned>(sample_sizes.size()));
-                        if (ZDICT_isError(dsz) || dsz == 0) continue;
-                        ctx.raw_dict_buf.resize(dsz);
-                        ctx.cdict = ZSTD_createCDict(ctx.raw_dict_buf.data(), ctx.raw_dict_buf.size(), ctx.zstd_level);
-                        ctx.ddict = ZSTD_createDDict(ctx.raw_dict_buf.data(), ctx.raw_dict_buf.size());
-                    } else if (dmode == "consensus_prefix") {
+                    if (dmode == "consensus_prefix") {
                         if (filtered_consensus.empty()) continue;
                         ctx.raw_dict_buf = filtered_consensus;
-                    } else if (dmode == "layer_shared_table") {
-                        if (filtered_chunks.size() < 2) continue;
-                        ctx.train_tables(filtered_chunks);
-                        if (!ctx.shared_bytes_overhead()) continue;
                     }
 
                     // Target 2 MiB for slow Zstd levels, rounding up to whole chunks.
@@ -1597,21 +1605,43 @@ std::vector<CodecBenchmarkPoint> run_probe_p7(
                     std::set<int32_t> layers;
                     uint64_t active_raw_bytes = 0;
                     for (size_t i = 0; i < eval_chunk_count; ++i) {
-                        size_t j = (2 * i + 1) * filtered_chunks.size() / (2 * eval_chunk_count);
+                        size_t j = stratified_index(i, eval_chunk_count, filtered_chunks.size());
                         selected[i] = j;
                         active_raw_bytes += filtered_chunks[j].size();
                         if (corp.layers[j] >= 0) layers.insert(corp.layers[j]);
+                    }
+
+                    // Layer-local dictionaries must be trained, charged and used
+                    // separately. Layers too small to train use ordinary packets.
+                    uint64_t shared_bytes = ctx.shared_bytes_overhead();
+                    std::map<int32_t, PreparedCodecContext> contexts;
+                    std::vector<const PreparedCodecContext*> chunk_ctx(eval_chunk_count, &ctx);
+                    if (dmode == "layer_shared_table" || dmode == "layer_zdict") {
+                        std::map<int32_t, std::vector<size_t>> by_layer;
+                        for (size_t i : selected) by_layer[corp.layers[i]].push_back(i);
+                        for (const auto& [layer, indices] : by_layer) {
+                            auto& local = contexts[layer];
+                            local.codec = codec;
+                            local.dict_mode = dmode;
+                            local.planes = ctx.planes;
+                            local.zstd_level = ctx.zstd_level;
+                            if (dmode == "layer_shared_table") local.train_tables(filtered_chunks, indices);
+                            else local.train_zdict(filtered_chunks, indices);
+                            shared_bytes += local.shared_bytes_overhead();
+                        }
+                        if (!shared_bytes) continue;
+                        for (size_t i = 0; i < eval_chunk_count; ++i)
+                            chunk_ctx[i] = &contexts.at(corp.layers[selected[i]]);
                     }
 
                     // Compress evaluated chunks
                     std::vector<std::vector<uint8_t>> comp_chunks(eval_chunk_count);
                     uint64_t comp_payload_bytes = 0;
                     for (size_t i = 0; i < eval_chunk_count; ++i) {
-                        comp_chunks[i] = compress_one_chunk(filtered_chunks[selected[i]].data(), filtered_chunks[selected[i]].size(), ctx);
+                        comp_chunks[i] = compress_one_chunk(filtered_chunks[selected[i]].data(), filtered_chunks[selected[i]].size(), *chunk_ctx[i]);
                         comp_payload_bytes += comp_chunks[i].size();
                     }
 
-                    uint64_t shared_bytes = ctx.shared_bytes_overhead();
                     uint64_t total_comp_bytes = comp_payload_bytes + shared_bytes;
 
                     // Verify 100% bit-exact roundtrip before timing
@@ -1624,7 +1654,7 @@ std::vector<CodecBenchmarkPoint> run_probe_p7(
                             decompress_and_unfilter_one(
                                 comp_chunks[i].data(), comp_chunks[i].size(),
                                 out_bufs[i].data(), corp.chunks[selected[i]].size(),
-                                corp.strides[selected[i]], elem_bits, filt, ctx, verify_scratch);
+                                corp.strides[selected[i]], elem_bits, filt, *chunk_ctx[i], verify_scratch);
                             if (out_bufs[i] != corp.chunks[selected[i]]) {
                                 verified = false;
                                 break;
@@ -1654,7 +1684,7 @@ std::vector<CodecBenchmarkPoint> run_probe_p7(
                                 decompress_and_unfilter_one(
                                     comp_chunks[i].data(), comp_chunks[i].size(),
                                     out_bufs[i].data(), corp.chunks[selected[i]].size(),
-                                    corp.strides[selected[i]], elem_bits, filt, ctx, s1);
+                                    corp.strides[selected[i]], elem_bits, filt, *chunk_ctx[i], s1);
                             }
                         }
                         auto t1 = std::chrono::steady_clock::now();
@@ -1679,7 +1709,7 @@ std::vector<CodecBenchmarkPoint> run_probe_p7(
                                 decompress_and_unfilter_one(
                                     comp_chunks[ci].data(), comp_chunks[ci].size(),
                                     thread_out[wid].data(), corp.chunks[selected[ci]].size(),
-                                    corp.strides[selected[ci]], elem_bits, filt, ctx, worker_scratch[wid]);
+                                    corp.strides[selected[ci]], elem_bits, filt, *chunk_ctx[ci], worker_scratch[wid]);
                             });
                             auto mt1 = std::chrono::steady_clock::now();
                             double sec_nt = std::chrono::duration<double>(mt1 - mt0).count();

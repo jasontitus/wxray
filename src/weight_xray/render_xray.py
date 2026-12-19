@@ -253,7 +253,10 @@ def render_group_xray_block(
         lines.append("[P3/P4/P6 ENTROPY, SPATIAL & CONSENSUS (bpw)]")
         h_parts: list[str] = []
         if p3:
-            h_parts.append(f"Raw H0: {p3['global_h0_bpw']:.2f}")
+            if p3["physical_bit_width"] > p3["histogram_bit_width"]:
+                h_parts.append(f"Estimated H0 (high half + low planes) {p3['estimated_h0_bpw']:.2f}")
+            else:
+                h_parts.append(f"Raw H0: {p3['global_h0_bpw']:.2f}")
         if p4:
             h_parts.append(f"-RowMode: {p4['sub_row_mode_h0_bpw']:.2f}")
             h_parts.append(f"-ColMode: {p4['sub_col_mode_h0_bpw']:.2f}")
@@ -351,7 +354,9 @@ def render_group_xray_block(
             )
 
     p8 = probes.get("p8_quant_advisor")
-    if p8 and p8.get("is_floating_point"):
+    if p8 and p8.get("is_floating_point") and not p8.get("rtn_sqnr_db"):
+        lines.append(f"\n[P8] {p8['recommended_method']}. {p8['rationale']}")
+    elif p8 and p8.get("is_floating_point"):
         lines.append("")
         lines.append("[P8 QUANTIZATION SUITABILITY & RCO SENSITIVITY]")
         lines.append(

@@ -205,7 +205,7 @@ Run `.venv/bin/python -m pytest -q tests/test_estimate_accuracy.py` for small re
 | Same layers, 3-bit exponent LUT | 25,165,824 → 17,702,400 bytes | Full simulation gave 17,702,400 bytes with SHA-256 parity |
 | BF16 values in FP32 | In-RAM estimate was 35.2% of raw and Huffman used 33.4% | 32.7% entropy bound |
 | Gaussian FP32 | Field split and Huffman used 83.4% of raw | 83.0% from exponent entropy plus 24 raw bits |
-| Embedding with decaying row norms | Sampled kurtosis was 170.29 | 161.78 across all rows |
+| Embedding with decaying row norms | Sampled kurtosis was 167.41 | 161.78 across all rows |
 
 The [experiment script](docs/review_experiments.py) defines the fixtures and codec settings. Entropy bounds exclude framing costs. These checks cover weight storage and reconstruction, with no model inference or calibration data.
 

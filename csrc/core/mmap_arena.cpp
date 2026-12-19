@@ -141,7 +141,7 @@ TensorSample::TensorSample(const TensorDescriptor& td, size_t cap, size_t alignm
     if (row && row <= cap && row % alignment == 0) alignment = row;
     // Bound random reads, retaining local runs for spatial statistics.
     run_bytes_ = std::max<size_t>(1, cap / alignment / 256) * alignment;
-    if (run_bytes_ > cap) return;
+    if (run_bytes_ > cap) throw std::invalid_argument("Sample budget smaller than one aligned unit");
     source_runs_ = view_.size() / run_bytes_;
     buf_.resize(cap / run_bytes_ * run_bytes_);
     for (size_t offset = 0; offset < buf_.size(); offset += run_bytes_) {
@@ -152,7 +152,7 @@ TensorSample::TensorSample(const TensorDescriptor& td, size_t cap, size_t alignm
 size_t TensorSample::source_offset(size_t offset) const {
     if (buf_.empty()) return offset;
     size_t run = offset / run_bytes_;
-    size_t selected = (2 * run + 1) * source_runs_ / (2 * (buf_.size() / run_bytes_));
+    size_t selected = stratified_index(run, buf_.size() / run_bytes_, source_runs_);
     return selected * run_bytes_ + offset % run_bytes_;
 }
 

@@ -213,7 +213,10 @@ P5CouplingResult run_probe_p5(
                 s_col_medians.resize(s_cols, 127);
                 std::vector<uint8_t> col_vals(s_rows);
                 for (size_t c = 0; c < s_cols; ++c) {
-                    for (size_t r = 0; r < s_rows; ++r) col_vals[r] = s_ptr[((2 * r + 1) * (s_bytes / s_cols) / (2 * s_rows)) * s_cols + c];
+                    for (size_t r = 0; r < s_rows; ++r) {
+                        size_t source_row = stratified_index(r, s_rows, s_bytes / s_cols);
+                        col_vals[r] = s_ptr[source_row * s_cols + c];
+                    }
                     std::nth_element(col_vals.begin(), col_vals.begin() + s_rows / 2, col_vals.end());
                     s_col_medians[c] = col_vals[s_rows / 2];
                 }

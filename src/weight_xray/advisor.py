@@ -218,6 +218,7 @@ def _build_unit_options(
     if (
         is_metadata
         or not p8.get("is_floating_point")
+        or p8.get("non_finite_count", 0)
         or not p8.get("rtn_sqnr_db")
         or phys_bw < 8.0
         or _is_router_or_sensitive_small(unit_name, grp.tensors, total_ckpt_bytes)
@@ -243,11 +244,13 @@ def _build_unit_options(
     svd32_overhead_bpw = (32.0 * (r_dim + c_dim) * 16.0) / float(r_dim * c_dim)
 
     def add_cand(oid: str, lbl: str, fam: str, bpw: float, sqnr_db: float) -> None:
-        b_bytes = int(round((num_params * bpw) / 8.0))
+        if not math.isfinite(sqnr_db) or not math.isfinite(bpw):
+            return
+        b_bytes = math.ceil(num_params * bpw / 8.0)
         if b_bytes >= best_lossless_bytes * 0.98:
             return
-        clamped_db = max(0.1, min(65.0, sqnr_db))
-        nmse = math.pow(10.0, -clamped_db / 10.0)
+        # Negative SQNR is meaningful when quantization error exceeds signal power.
+        nmse = math.pow(10.0, -sqnr_db / 10.0)
         w_cost = param_share * sens_mult * nmse
         options.append(
             QuantOption(
@@ -256,7 +259,7 @@ def _build_unit_options(
                 family=fam,
                 effective_bpw=round(bpw, 3),
                 after_bytes=b_bytes,
-                sqnr_db=round(clamped_db, 2),
+                sqnr_db=round(sqnr_db, 2),
                 nmse=nmse,
                 weighted_cost=w_cost,
                 is_lossless=False,
@@ -297,7 +300,7 @@ def _build_unit_options(
     if wht_gain_3b >= 0.30 or float(p8.get("kurtosis_raw_max", 3.0)) >= 4.5:
         add_cand("q3", "3-bit Hadamard+Trellis (estimated)", "STQ_3B", 3.20, s3_stq + 0.45)
     else:
-        add_cand("q3", "3-bit Non-Uniform Scalar (GSQ-3b, no WHT cost)", "GSQ_3B", 3.25, s3_gsq)
+        add_cand("q3", "3-bit Non-Uniform Scalar (GSQ-3b, no WHT cost)", "GSQ_3B", 3 + scale_bpw, s3_gsq)
 
     # ~2.3-2.5 bpw tier: SVDQuant rank-32 + 2b GSQ (when low-rank) vs GSQ-2b scalar
     if svd_top32 >= 32.0 and s2_svd > s2_gsq + 0.55:
@@ -305,10 +308,10 @@ def _build_unit_options(
             "svd2",
             f"SVDQuant (rank-32 BF16 + 2b GSQ, +{svd32_overhead_bpw:.2f}b)",
             "SVD32_2B",
-            2.25 + svd32_overhead_bpw,
+            2 + scale_bpw + svd32_overhead_bpw,
             s2_svd,
         )
-    add_cand("gsq2", "2-bit Non-Uniform Scalar (GSQ-2b)", "GSQ_2B", 2.25, s2_gsq)
+    add_cand("gsq2", "2-bit Non-Uniform Scalar (GSQ-2b)", "GSQ_2B", 2 + scale_bpw, s2_gsq)
 
     # Sub-2.2 bpw Hadamard + Trellis tiers (STQ 2.0 & STQ 1.75)
     add_cand("stq2", "2.0-bpw Hadamard+Trellis (STQ-2.0, estimated)", "STQ_2B", 2.10, s2_stq + 0.55)

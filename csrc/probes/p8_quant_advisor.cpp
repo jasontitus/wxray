@@ -84,7 +84,7 @@ bool is_fp_dtype(LogicalDType dt) {
            dt == LogicalDType::FP8_E4M3 || dt == LogicalDType::FP8_E5M2;
 }
 
-// Decodes a 2D float32 sample (up to max_rows x max_cols) from a floating-point tensor.
+// Decode a 2D sample within an element budget of max_rows * max_cols.
 void decode_f32_sample(
     const TensorDescriptor& td,
     size_t max_rows,
@@ -107,7 +107,10 @@ void decode_f32_sample(
     if (full_cols > total_elems) full_cols = total_elems;
     size_t full_rows = std::max<size_t>(1, total_elems / std::max<size_t>(1, full_cols));
 
-    cols_out = std::min(full_cols, max_cols);
+    // Preserve a short final quantization group instead of discarding its columns.
+    const size_t tail = full_cols % 64;
+    const size_t groups = std::min(full_cols / 64, (max_cols - tail) / 64);
+    cols_out = groups * 64 + tail;
     // Spend the same element budget on more rows for narrow, frequency-ordered embeddings.
     rows_out = std::min(full_rows, std::min<size_t>(4096, max_rows * max_cols / cols_out));
     auto view = MmapArena::instance().acquire(td.shard_path, td.byte_offset, td.byte_length, false);
@@ -115,15 +118,16 @@ void decode_f32_sample(
 
     // Sample whole 64-column quantization groups, keeping the same columns in each row.
     std::vector<size_t> columns(cols_out);
-    for (size_t c = 0; c < cols_out; ++c) {
-        columns[c] = full_cols == cols_out ? c :
-            ((2 * (c / 64) + 1) * (full_cols / 64) / (2 * (cols_out / 64))) * 64 + c % 64;
+    for (size_t group = 0; group < groups; ++group) {
+        size_t source = stratified_index(group, groups, full_cols / 64);
+        std::iota(columns.begin() + group * 64, columns.begin() + (group + 1) * 64, source * 64);
     }
+    std::iota(columns.begin() + groups * 64, columns.end(), full_cols - tail);
     out_mat.resize(rows_out * cols_out, 0.0f);
     non_finite_cnt = 0;
 
     for (size_t r = 0; r < rows_out; ++r) {
-        size_t source_row = (2 * r + 1) * full_rows / (2 * rows_out);
+        size_t source_row = stratified_index(r, rows_out, full_rows);
         const uint8_t* rp = ptr + source_row * full_cols * elem_bytes;
         float* dst = out_mat.data() + r * cols_out;
         for (size_t j = 0; j < cols_out; ++j) {
@@ -267,8 +271,7 @@ double eval_nonuniform_gsq_group64_sqnr_db(const float* mat, size_t rows, size_t
     active_norm_sample.reserve(16384);
 
     double total_sig_sq = 0.0;
-    size_t sample_stride = std::max<size_t>(1, total / 16384);
-    size_t flat_seen = 0;
+    size_t active_count = 0;
 
     for (size_t r = 0; r < rows; ++r) {
         const float* rp = mat + r * cols;
@@ -285,7 +288,6 @@ double eval_nonuniform_gsq_group64_sqnr_db(const float* mat, size_t rows, size_t
             size_t g_idx = r * groups_per_row + gb;
             if (s2 <= 0.0) {
                 group_rms[g_idx] = 0.0f;
-                flat_seen += glen;
                 continue;
             }
             float rms = static_cast<float>(std::sqrt(s2 / static_cast<double>(glen)));
@@ -294,14 +296,27 @@ double eval_nonuniform_gsq_group64_sqnr_db(const float* mat, size_t rows, size_t
             for (size_t j = 0; j < glen; ++j) {
                 float nv = rp[c0 + j] * inv_rms;
                 np[c0 + j] = nv;
-                if ((flat_seen % sample_stride) == 0 && active_norm_sample.size() < 16384) {
-                    active_norm_sample.push_back(nv);
-                }
-                flat_seen++;
             }
+            active_count += glen;
         }
     }
-    if (total_sig_sq <= 1e-30 || active_norm_sample.empty()) return 99.0;
+    if (total_sig_sq <= 1e-30 || !active_count) return 99.0;
+
+    // Train the codebook on the active groups. A fixed stride can miss the
+    // signal entirely when nonzero columns repeat at the group boundary.
+    size_t count = std::min<size_t>(active_count, 16384);
+    size_t seen = 0;
+    for (size_t g = 0; g < n_groups; ++g) {
+        if (group_rms[g] == 0.0f) continue;
+        size_t col = (g % groups_per_row) * 64;
+        size_t len = std::min<size_t>(64, cols - col);
+        while (active_norm_sample.size() < count) {
+            size_t pos = stratified_index(active_norm_sample.size(), count, active_count);
+            if (pos >= seen + len) break;
+            active_norm_sample.push_back(norm_vals[(g / groups_per_row) * cols + col + (pos - seen)]);
+        }
+        seen += len;
+    }
 
     std::vector<float> sorted_s = active_norm_sample;
     std::sort(sorted_s.begin(), sorted_s.end());
@@ -385,17 +400,16 @@ void eval_randomized_svd32(
         return;
     }
 
-    // Stride across sample_rows x sample_cols to cover the matrix span evenly
-    size_t r_step = std::max<size_t>(1, sample_rows / m);
-    size_t c_step = std::max<size_t>(1, sample_cols / n);
-
+    // Spread the sketch over the entire sample, including non-integral strides.
+    std::vector<size_t> column_indices(n);
+    for (size_t c = 0; c < n; ++c) column_indices[c] = stratified_index(c, n, sample_cols);
     std::vector<double> B(m * n, 0.0);
     std::vector<float> B_f32(m * n, 0.0f);
     double frob_sq = 0.0;
     for (size_t r = 0; r < m; ++r) {
-        size_t sr = std::min(sample_rows - 1, r * r_step);
+        size_t sr = stratified_index(r, m, sample_rows);
         for (size_t c = 0; c < n; ++c) {
-            size_t sc = std::min(sample_cols - 1, c * c_step);
+            size_t sc = column_indices[c];
             float vf = mat[sr * sample_cols + sc];
             double v = static_cast<double>(vf);
             B[r * n + c] = v;
@@ -650,6 +664,7 @@ struct PerTensorP8Obs {
     uint64_t elems = 0;
     uint64_t non_finite = 0;
     bool has_signal = false;
+    bool below_threshold = false;
     double rms = 0.0;
     double mu_raw = 0.0;
     double mu_wht64 = 0.0;
@@ -699,7 +714,7 @@ P8QuantAdvisorResult run_probe_p8(
         size_t rows = 0, cols = 0;
         decode_f32_sample(td, 384, 4096, evict_pages, mat, rows, cols, o.non_finite);
         o.elems = mat.size();
-        if (o.elems == 0) return;
+        if (o.elems == 0 || o.non_finite) return;
 
         double sum_sq = 0.0;
         float amax_raw = 0.0f;
@@ -708,7 +723,7 @@ P8QuantAdvisorResult run_probe_p8(
             amax_raw = std::max(amax_raw, std::fabs(v));
         }
         if (sum_sq <= 1e-30 || amax_raw <= 0.0f) {
-            o.has_signal = false;
+            o.below_threshold = amax_raw > 0.0f;
             return;
         }
         o.has_signal = true;
@@ -847,13 +862,25 @@ P8QuantAdvisorResult run_probe_p8(
             o.stable_rank, o.top32_pct, o.sqnr2_svd32);
     });
 
-    double signal_cnt = 0.0;
-    double signal_elements = 0.0;
+    bool below_threshold = false;
     for (const auto& o : obs) {
         if (o.elems == 0) continue;
         out.evaluated_tensors++;
         out.evaluated_elements += o.elems;
         out.non_finite_count += o.non_finite;
+        below_threshold |= o.below_threshold;
+    }
+    if (out.non_finite_count || below_threshold) {
+        out.recommended_method = "Lossless only";
+        out.rationale = out.non_finite_count
+            ? "Non-finite weights detected. Inspect the checkpoint before quantization."
+            : "Sampled signal power is too small for reliable quantization estimates.";
+        return out;
+    }
+
+    double signal_cnt = 0.0;
+    double signal_elements = 0.0;
+    for (const auto& o : obs) {
         if (!o.has_signal) continue;
         signal_cnt += 1.0;
         signal_elements += o.elems;
@@ -927,7 +954,7 @@ P8QuantAdvisorResult run_probe_p8(
         out.sqnr2_rtn_db = out.sqnr2_awq_db = out.sqnr2_gsq_db = out.sqnr2_stq_db = out.sqnr2_svd32_db = 99.0;
         out.sqnr3_rtn_db = out.sqnr3_gsq_db = out.sqnr3_stq_db = 99.0;
         out.sqnr4_rtn_db = out.sqnr4_gsq_db = out.sqnr4_rotated_db = 99.0;
-        out.recommended_method = "Lossless Zero/RLE";
+        out.recommended_method = "Verify zeros before using RLE";
         out.rationale = "All sampled weights are zero.";
         return out;
     }

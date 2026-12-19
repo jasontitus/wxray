@@ -35,6 +35,7 @@ def build_json_document(
             formatted_probes["p1_bitplanes"] = {
                 "physical_bit_width": p1["physical_bit_width"],
                 "exponent_lut_bpw": p1["exponent_lut_bpw"],
+                "constant_low_bytes": p1["constant_low_bytes"],
                 "bit_width": p1["bit_width"],
                 "plane_one_prob": [round(float(x), 4) for x in p1["plane_one_prob"]],
                 "plane_entropy": [round(float(x), 4) for x in p1["plane_entropy"]],
@@ -70,6 +71,9 @@ def build_json_document(
             oob_k4 = next((c for c in p3.get("oob_curves", []) if c["k_entries"] == 4), None)
             formatted_probes["p3_lut_curves"] = {
                 "scope": "per_tensor",
+                "histogram_bit_width": p3["histogram_bit_width"],
+                "physical_bit_width": p3["physical_bit_width"],
+                "estimated_h0_bpw": round(float(p3["estimated_h0_bpw"]), 4),
                 "global_h0_bpw": round(float(p3["global_h0_bpw"]), 4),
                 "per_tensor_h0_mean_bpw": round(float(p3["per_tensor_h0_mean_bpw"]), 4),
                 "oob_2bit_k4": oob_k4,

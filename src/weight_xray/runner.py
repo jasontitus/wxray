@@ -211,12 +211,23 @@ def analyze_equivalence_group(
     need_p123 = bool(enabled_probes & {"P1", "P2", "P3"})
     if need_p123:
         r123 = dict(_wxray_core.run_p1_p2_p3(primary_descs, num_threads, True))
+        # The native pass computes all three together. Preserve the inputs used
+        # to price a LUT or estimate entropy even for a single-probe request.
+        p1 = r123["p1_bitplanes"]
         if "P1" in enabled_probes:
-            probes_out["p1_bitplanes"] = dict(r123["p1_bitplanes"])
+            probes_out["p1_bitplanes"] = dict(p1, constant_low_bytes=r123["p2_support"]["constant_low_bytes"])
         if "P2" in enabled_probes:
             probes_out["p2_support"] = dict(r123["p2_support"])
         if "P3" in enabled_probes:
-            probes_out["p3_lut_curves"] = dict(r123["p3_lut_curves"])
+            p3 = dict(r123["p3_lut_curves"])
+            p3["histogram_bit_width"] = p1["bit_width"]
+            p3["physical_bit_width"] = p1["physical_bit_width"]
+            # A 32-bit value uses a joint high-half histogram and two low byte planes.
+            h0 = p3["global_h0_bpw"]
+            if p1["physical_bit_width"] == 32:
+                h0 += sum(p1["byte_plane_h0_bits"][:2])
+            p3["estimated_h0_bpw"] = min(p1["physical_bit_width"], h0)
+            probes_out["p3_lut_curves"] = p3
 
     if "P4" in enabled_probes:
         probes_out["p4_spatial"] = dict(_wxray_core.run_p4(primary_descs, num_threads, True))
@@ -398,7 +409,7 @@ def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, A
             simd_mech = "bimodal 3b/4b block32"
 
     # P1 measures the same per-tensor exponent LUT and aligned sidecar as sim.
-    low = p2.get("constant_low_bytes", [])
+    low = p2.get("constant_low_bytes", p1.get("constant_low_bytes", []))
     label = grp.logical_dtype.upper()
     if low:
         label = "FP32 to BF16" if low == [0, 0] else f"{label} strip {len(low)} constant byte(s)"
@@ -435,10 +446,7 @@ def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, A
         max_r = max(1.0, max(float(r["ratio"]) for r in p7))
         ceil_bytes = min(ceil_bytes, int(round(raw_bytes * (s_share + w_share / max_r))))
     if p3:
-        h0 = float(p3.get("global_h0_bpw", phys_bw))
-        if phys_bw == 32.0:
-            planes = p1.get("byte_plane_h0_bits", [])
-            h0 = min(32.0, h0 + (sum(planes[:2]) if len(planes) == 4 else 16.0))
+        h0 = float(p3.get("estimated_h0_bpw", p3.get("global_h0_bpw", phys_bw)))
         if 0.0 < h0 < phys_bw:
             ceil_bytes = min(ceil_bytes, int(round(raw_bytes * (s_share + w_share * (h0 / phys_bw)))))
 

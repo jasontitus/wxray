@@ -21,8 +21,8 @@ def synthesize_group_diagnosis(
     p6 = probes.get("p6_consensus") or {}
     p7 = probes.get("p7_codec_all") or probes.get("p7_codec_pareto") or []
 
-    bit_w = int(p1.get("bit_width", 8) or 8)
-    raw_h0 = float(p3.get("global_h0_bpw", bit_w))
+    bit_w = int(p1.get("physical_bit_width") or p3.get("physical_bit_width") or 8)
+    raw_h0 = float(p3.get("estimated_h0_bpw", p3.get("global_h0_bpw", bit_w)))
     p4_raw_h0 = float(p4.get("raw_h0_bpw", raw_h0))
     sub_col_h0 = float(p4.get("sub_col_mode_h0_bpw", p4_raw_h0))
     p4_col_gain = max(0.0, p4_raw_h0 - sub_col_h0)
@@ -59,7 +59,7 @@ def synthesize_group_diagnosis(
     oob_curves = p3.get("oob_curves") or []
     best_oob_2b = next((c for c in oob_curves if c.get("k_entries") == 4), None)
     best_simd_bpw = float(bit_w)
-    if logical_dtype != "fp32" and best_oob_2b and float(best_oob_2b.get("effective_bpw", bit_w)) < bit_w * 0.75:
+    if bit_w <= 16 and best_oob_2b and float(best_oob_2b.get("effective_bpw", bit_w)) < bit_w * 0.75:
         bpw = float(best_oob_2b["effective_bpw"])
         best_simd_bpw = min(best_simd_bpw, bpw)
         saved_gb = (group_total_bytes * (1.0 - bpw / bit_w)) / 1e9
@@ -111,7 +111,11 @@ def synthesize_group_diagnosis(
         )
 
     p8 = probes.get("p8_quant_advisor") or {}
-    if p8 and p8.get("is_floating_point"):
+    if p8.get("non_finite_count"):
+        bullets.append(f"Found {p8['non_finite_count']:,} non-finite sampled weights. Use lossless storage only.")
+    elif p8.get("is_floating_point") and not p8.get("rtn_sqnr_db"):
+        bullets.append(p8["rationale"])
+    elif p8 and p8.get("is_floating_point"):
         bullets.append(
             f"Quant Advisor [{p8.get('recommended_method')}]: mu={p8.get('mu_raw_mean', 0.0):.1f}->{p8.get('mu_wht64_mean', 0.0):.1f} (WHT64), "
             f"kurt={p8.get('kurtosis_raw_mean', 0.0):.2f}->{p8.get('kurtosis_wht64_mean', 0.0):.2f}, "
@@ -120,7 +124,7 @@ def synthesize_group_diagnosis(
             f"{p8.get('sqnr2_gsq_db', 0.0):.1f}/{p8.get('sqnr2_stq_db', 0.0):.1f} dB."
         )
 
-    low = p2.get("constant_low_bytes", [])
+    low = p2.get("constant_low_bytes", p1.get("constant_low_bytes", []))
     if low:
         complete = probes.get("coverage", {}).get("statistics_bytes") == group_total_bytes
         scope = "All values" if complete else "Sampled values"
@@ -200,8 +204,8 @@ def synthesize_group_diagnosis(
         shown = ", ".join(str(x) for x in anomalies[:6])
         bullets.append(f"Outlier depth warning: layers [{shown}] deviate from median trajectory; guard with raw fallback bit.")
 
+    if not bullets and p3:
+        bullets.append(f"Estimated H0 is {raw_h0:.2f}/{bit_w} bpw for {logical_dtype}.")
     if not bullets:
-        bullets.append(
-            f"High-entropy stream (H0={raw_h0:.2f}/{bit_w} bpw, {logical_dtype}): minimal lossless headroom; keep raw aligned passthrough."
-        )
+        bullets.append("The selected probes did not identify a specific compression strategy.")
     return bullets

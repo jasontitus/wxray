@@ -215,3 +215,121 @@ def test_fp32_special_values_with_nonzero_low_bits(tmp_path: Path) -> None:
     assert support["subnormal_count"] == 2
     assert support["nan_count"] == 1
     assert not support["constant_low_bytes"]
+
+
+@pytest.mark.parametrize("shape", [(8192, 64), (64, 8192), (64, 4097)])
+def test_p8_periodic_signal_and_short_last_group(tmp_path: Path, shape: tuple[int, int]) -> None:
+    x = np.random.default_rng(42).normal(size=shape).astype("f4")
+    if shape[1] == 64:
+        x[1::2] = 0
+    elif shape[1] == 8192:
+        x.reshape(64, -1, 64)[:, 1::2] = 0
+    else:
+        x[:, :-1] = 0
+    save_file({"model.embed_tokens.weight": x}, tmp_path / "model.safetensors")
+    cat = load_checkpoint_catalog(tmp_path)
+    probes, _ = analyze_equivalence_group(cat, cat.groups[0], {"P8"})
+    p8 = probes["p8_quant_advisor"]
+    assert p8["rms_mean"] == pytest.approx(np.sqrt(np.mean(x**2)), rel=0.05)
+    assert p8["rtn_sqnr_db"]
+
+
+def test_periodic_chunks_and_sub_element_codec_cap(tmp_path: Path) -> None:
+    from weight_xray import _wxray_core
+    from weight_xray.sim_dsl import tensor_meta_to_native_dict
+
+    chunks = np.random.default_rng(42).integers(0, 256, (256, 4096), dtype="u1")
+    chunks[1::2] = 0
+    save_file({"chunks.weight": chunks, "float.weight": np.ones((32, 64), dtype="f4")}, tmp_path / "model.safetensors")
+    cat = load_checkpoint_catalog(tmp_path)
+    tensors = {g.pattern: tensor_meta_to_native_dict(g.tensors[0]) for g in cat.groups}
+
+    def measure(name, kind, cap):
+        return _wxray_core.run_p7([tensors[name]], [kind], ["raw"], ["huf0"], ["none"], 7.5, 1, cap)
+
+    (sample,) = measure("chunks.weight", "4k", chunks.nbytes // 2)
+    (full,) = measure("chunks.weight", "4k", chunks.nbytes)
+    assert sample["raw_bytes"] == chunks.nbytes // 2
+    assert 1 / sample["ratio"] == pytest.approx(1 / full["ratio"], abs=0.02)
+    assert measure("float.weight", "tensor", 1) == []
+    assert measure("float.weight", "tensor", 259)[0]["raw_bytes"] == 256
+
+
+def test_partial_probes_keep_fp32_narrowing_and_entropy_context(tmp_path: Path) -> None:
+    x = np.random.default_rng(42).normal(size=(256, 128)).astype("f4")
+    x.view("u4")[:] &= 0xFFFF0000
+    save_file({"model.embed_tokens.weight": x}, tmp_path / "model.safetensors")
+    cat = load_checkpoint_catalog(tmp_path)
+    (grp,) = cat.groups
+    combined, _ = analyze_equivalence_group(cat, grp, {"P1", "P2", "P3"})
+    expected = compute_group_footprint_estimates(grp, combined)
+    p1, diag = analyze_equivalence_group(cat, grp, {"P1"})
+    assert "BF16" in compute_group_footprint_estimates(grp, p1)["simd_mechanism"]
+    assert any("BF16" in line for line in diag)
+    p3, diag = analyze_equivalence_group(cat, grp, {"P3"})
+    assert compute_group_footprint_estimates(grp, p3)["ceiling_after_bytes"] == expected["ceiling_after_bytes"]
+    assert any("/32 bpw" in line for line in diag)
+    doc = build_json_document(cat, [(grp, p3, diag)])
+    reported = doc["equivalence_groups"][0]["probes"]
+    assert set(reported) == {"p3_lut_curves"}
+    assert reported["p3_lut_curves"]["histogram_bit_width"] == 16
+    assert reported["p3_lut_curves"]["estimated_h0_bpw"] == reported["p3_lut_curves"]["global_h0_bpw"]
+
+
+def test_advisor_keeps_negative_sqnr_and_charges_tail_scales(tmp_path: Path) -> None:
+    x = np.random.default_rng(42).normal(0, 0.01, (257, 129)).astype("f4")
+    x[:, ::64] = 100
+    save_file({"model.embed_tokens.weight": x}, tmp_path / "model.safetensors")
+    cat = load_checkpoint_catalog(tmp_path)
+    (grp,) = cat.groups
+    probes, _ = analyze_equivalence_group(cat, grp, {"P8"})
+    fp = compute_group_footprint_estimates(grp, probes)
+    options, _ = _build_unit_options(grp.pattern, grp, "global", probes, fp, x.nbytes, x.size, False, True)
+    by_id = {o.option_id: o for o in options}
+    measured = probes["p8_quant_advisor"]["rtn_sqnr_db"]["2"]
+    assert measured < 0
+    assert by_id["fse2"].sqnr_db == pytest.approx(measured, abs=0.01)
+    assert by_id["fse2"].nmse > 1
+    assert by_id["gsq2"].after_bytes == (2 * x.size + 7) // 8 + 2 * 257 * 3
+
+
+def test_codec_tables_are_local_to_each_layer(tmp_path: Path) -> None:
+    from weight_xray import _wxray_core
+    from weight_xray.sim_dsl import tensor_meta_to_native_dict
+
+    x = np.random.default_rng(42).integers(1, 8, (128, 512), dtype="u1")
+    save_file({f"model.layers.{i}.mlp.up_proj.weight": x.copy() for i in range(2)}, tmp_path / "model.safetensors")
+    (grp,) = load_checkpoint_catalog(tmp_path).groups
+    tensors = [tensor_meta_to_native_dict(t) for t in grp.tensors]
+
+    def measure(selected):
+        results = _wxray_core.run_p7(
+            selected, ["4k"], ["raw"], ["huf0", "fse", "zstd3"],
+            ["layer_shared_table", "layer_zdict"], 7.5, 2, 1024**2,
+        )
+        return {point["codec"]: point for point in results}
+
+    one, two = measure(tensors[:1]), measure(tensors)
+    assert set(one) == set(two) == {"huf0", "fse", "zstd3"}
+    for codec in one:
+        assert two[codec]["bit_exact_verified"]
+        assert two[codec]["shared_dict_bytes"] == 2 * one[codec]["shared_dict_bytes"] > 0
+        assert two[codec]["compressed_bytes"] == 2 * one[codec]["compressed_bytes"]
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, 1e-30])
+def test_advisor_rejects_unreliable_quantization_estimates(tmp_path: Path, value: float) -> None:
+    x = np.full((256, 128), value, dtype="f4")
+    if not np.isfinite(value):
+        x[1:] = 1.0
+    save_file({"model.embed_tokens.weight": x}, tmp_path / "model.safetensors")
+    cat = load_checkpoint_catalog(tmp_path)
+    (grp,) = cat.groups
+    probes, diag = analyze_equivalence_group(cat, grp, {"P8"})
+    p8 = probes["p8_quant_advisor"]
+    assert p8["recommended_method"] == "Lossless only"
+    assert not p8["rtn_sqnr_db"]
+    assert "Lossless only" in render_xray_digest(cat, [(grp, probes, diag)])
+    fp = compute_group_footprint_estimates(grp, probes)
+    options, _ = _build_unit_options(grp.pattern, grp, "global", probes, fp, x.nbytes, x.size, False, True)
+    assert [o.option_id for o in options] == ["lossless"]

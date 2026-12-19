@@ -93,7 +93,21 @@ private:
     std::unordered_map<std::string, CacheItem> cache_;
 };
 
-// Gather bounded, evenly spaced runs of whole rows. Uncapped reads stay zero-copy.
+// Pick one item per disjoint stratum, varying the offset by the golden-ratio
+// fraction. A fixed midpoint can select only odd rows or only even chunks.
+// Requires index < count <= population. Full coverage preserves source order.
+inline size_t stratified_index(size_t index, size_t count, size_t population) {
+    if (count == population) return index;
+    const auto boundary = [=](size_t i) {
+        return static_cast<size_t>(static_cast<unsigned __int128>(i) * population / count);
+    };
+    const size_t start = boundary(index);
+    const size_t span = boundary(index + 1) - start;
+    const uint32_t phase = 0x80000000U + static_cast<uint32_t>(index) * 0x9E3779B9U;
+    return start + static_cast<size_t>((static_cast<unsigned __int128>(phase) * span) >> 32);
+}
+
+// Gather bounded runs of whole rows. Uncapped reads stay zero-copy.
 // Keep the mapping to physical offsets so P5 reads the scale for the same block.
 class TensorSample {
 public:
