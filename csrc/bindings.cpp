@@ -20,16 +20,46 @@ namespace wxray {
 
 namespace {
 
+uint64_t cast_nonneg_u64(const nb::dict& d, const char* key) {
+    nb::handle h = d[key];
+    if (nb::isinstance<nb::bool_>(h)) {
+        throw std::invalid_argument(std::string("Field '") + key + "' must be an integer, not bool");
+    }
+    int64_t v = 0;
+    if (nb::try_cast<int64_t>(h, v)) {
+        if (v < 0) {
+            throw std::invalid_argument(std::string("Field '") + key + "' must be >= 0");
+        }
+        return static_cast<uint64_t>(v);
+    }
+    uint64_t uv = 0;
+    if (nb::try_cast<uint64_t>(h, uv)) {
+        return uv;
+    }
+    throw std::invalid_argument(std::string("Field '") + key + "' must be an integer in [0, 2^64 - 1]");
+}
+
+uint32_t cast_nonneg_u32(const nb::dict& d, const char* key) {
+    uint64_t uv = cast_nonneg_u64(d, key);
+    if (uv > UINT32_MAX) {
+        throw std::invalid_argument(std::string("Field '") + key + "' exceeds UINT32_MAX");
+    }
+    return static_cast<uint32_t>(uv);
+}
+
 TensorDescriptor dict_to_tensor_desc(const nb::dict& d) {
     TensorDescriptor td;
     td.name = nb::cast<std::string>(d["name"]);
     td.shard_path = nb::cast<std::string>(d["shard_path"]);
-    td.byte_offset = nb::cast<uint64_t>(d["byte_offset"]);
-    td.byte_length = nb::cast<uint64_t>(d["byte_length"]);
-    if (d.contains("sample_cap")) td.sample_cap = nb::cast<uint64_t>(d["sample_cap"]);
-    td.rows = d.contains("rows") ? nb::cast<uint64_t>(d["rows"]) : 1;
-    td.cols = d.contains("cols") ? nb::cast<uint64_t>(d["cols"]) : 1;
+    td.byte_offset = cast_nonneg_u64(d, "byte_offset");
+    td.byte_length = cast_nonneg_u64(d, "byte_length");
+    if (d.contains("sample_cap")) td.sample_cap = cast_nonneg_u64(d, "sample_cap");
+    td.rows = d.contains("rows") ? cast_nonneg_u64(d, "rows") : 1;
+    td.cols = d.contains("cols") ? cast_nonneg_u64(d, "cols") : 1;
     td.dtype = parse_logical_dtype(nb::cast<std::string>(d["logical_dtype"]));
+    if (d.contains("physical_bpw")) {
+        td.physical_bpw = nb::cast<double>(d["physical_bpw"]);
+    }
     td.layer_idx = d.contains("layer_idx") ? nb::cast<int32_t>(d["layer_idx"]) : -1;
     td.expert_idx = d.contains("expert_idx") ? nb::cast<int32_t>(d["expert_idx"]) : -1;
     td.role = d.contains("proj_role") ? nb::cast<std::string>(d["proj_role"]) : "";
@@ -71,6 +101,7 @@ NB_MODULE(_wxray_core, m) {
 
     m.def("default_hardware_threads", &wxray::default_hardware_threads);
     m.def("clear_mmap_cache", []() { wxray::MmapArena::instance().clear(); });
+    m.def("evict_mmap_prefix", [](const std::string& prefix) { wxray::MmapArena::instance().evict_prefix(prefix); }, "prefix"_a);
 
     m.def("duplicate_payloads", [](const nb::list& tensors) {
         auto tds = wxray::list_to_tensor_descs(tensors);
@@ -85,7 +116,8 @@ NB_MODULE(_wxray_core, m) {
             wxray::Sha256Streamer hash;
             for (size_t offset : {size_t(0), (view.size() - n) / 2, view.size() - n})
                 hash.update(view.data() + offset, n);
-            auto& possible = candidates[hash.finish_hex()];
+            std::string bucket_key = std::to_string(view.size()) + ":" + hash.finish_hex();
+            auto& possible = candidates[bucket_key];
             for (size_t j : possible) {
                 const auto& other = tds[j];
                 auto ref = wxray::MmapArena::instance().acquire(other.shard_path, other.byte_offset, other.byte_length, false);
@@ -347,6 +379,7 @@ NB_MODULE(_wxray_core, m) {
                 d["net_io_1t_gbps"] = p.net_io_1t_gbps;
                 d["net_io_nt_gbps"] = p.net_io_nt_gbps;
                 d["io_accelerating"] = p.io_accelerating;
+                d["io_accelerating_nt"] = p.io_accelerating_nt;
                 d["bit_exact_verified"] = p.bit_exact_verified;
                 d["is_pareto"] = p.is_pareto;
                 out.append(d);
@@ -422,11 +455,12 @@ NB_MODULE(_wxray_core, m) {
             if (spec_dict.contains("shared_context_type"))
                 spec.shared_context_type = nb::cast<std::string>(spec_dict["shared_context_type"]);
             if (spec_dict.contains("max_shared_bytes_per_layer"))
-                spec.max_shared_bytes_per_layer = nb::cast<uint64_t>(spec_dict["max_shared_bytes_per_layer"]);
+                spec.max_shared_bytes_per_layer = wxray::cast_nonneg_u64(spec_dict, "max_shared_bytes_per_layer");
             if (spec_dict.contains("max_escape_rate_p99"))
                 spec.max_escape_rate_p99 = nb::cast<double>(spec_dict["max_escape_rate_p99"]);
             if (spec_dict.contains("max_static_escape_buffer_bytes"))
-                spec.max_static_escape_buffer_bytes = nb::cast<uint64_t>(spec_dict["max_static_escape_buffer_bytes"]);
+                spec.max_static_escape_buffer_bytes =
+                    wxray::cast_nonneg_u64(spec_dict, "max_static_escape_buffer_bytes");
             if (spec_dict.contains("verify_sha256"))
                 spec.verify_sha256 = nb::cast<bool>(spec_dict["verify_sha256"]);
 
@@ -436,18 +470,20 @@ NB_MODULE(_wxray_core, m) {
                     wxray::SimStageSpec st;
                     st.op = nb::cast<std::string>(sd["op"]);
                     if (sd.contains("wrap")) st.wrap = nb::cast<std::string>(sd["wrap"]);
-                    if (sd.contains("index_bits")) st.index_bits = nb::cast<uint32_t>(sd["index_bits"]);
-                    if (sd.contains("table_entries")) st.table_entries = nb::cast<uint32_t>(sd["table_entries"]);
-                    if (sd.contains("subtile_elements")) st.subtile_elements = nb::cast<uint32_t>(sd["subtile_elements"]);
+                    if (sd.contains("index_bits")) st.index_bits = wxray::cast_nonneg_u32(sd, "index_bits");
+                    if (sd.contains("table_entries")) st.table_entries = wxray::cast_nonneg_u32(sd, "table_entries");
+                    if (sd.contains("subtile_elements"))
+                        st.subtile_elements = wxray::cast_nonneg_u32(sd, "subtile_elements");
                     if (sd.contains("escape_index_type"))
                         st.escape_index_type = nb::cast<std::string>(sd["escape_index_type"]);
                     if (sd.contains("escape_value_type"))
                         st.escape_value_type = nb::cast<std::string>(sd["escape_value_type"]);
                     if (sd.contains("escape_packing")) st.escape_packing = nb::cast<std::string>(sd["escape_packing"]);
-                    if (sd.contains("tile_elements")) st.tile_elements = nb::cast<uint32_t>(sd["tile_elements"]);
-                    if (sd.contains("max_exceptions")) st.max_exceptions = nb::cast<uint32_t>(sd["max_exceptions"]);
-                    if (sd.contains("max_top_outliers")) st.max_top_outliers = nb::cast<uint32_t>(sd["max_top_outliers"]);
-                    if (sd.contains("boundary_bytes")) st.boundary_bytes = nb::cast<uint32_t>(sd["boundary_bytes"]);
+                    if (sd.contains("tile_elements")) st.tile_elements = wxray::cast_nonneg_u32(sd, "tile_elements");
+                    if (sd.contains("max_exceptions")) st.max_exceptions = wxray::cast_nonneg_u32(sd, "max_exceptions");
+                    if (sd.contains("max_top_outliers"))
+                        st.max_top_outliers = wxray::cast_nonneg_u32(sd, "max_top_outliers");
+                    if (sd.contains("boundary_bytes")) st.boundary_bytes = wxray::cast_nonneg_u32(sd, "boundary_bytes");
                     spec.stages.push_back(std::move(st));
                 }
             }

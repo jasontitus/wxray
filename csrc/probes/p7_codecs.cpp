@@ -237,7 +237,7 @@ void filter_field_split_fwd(const uint8_t* src, uint8_t* dst, size_t len, uint32
         uint16x8_t m7f = vdupq_n_u16(0x007F);
         uint16x8_t m80 = vdupq_n_u16(0x0080);
         for (; i + 8 <= n; i += 8) {
-            uint16x8_t w = vld1q_u16(reinterpret_cast<const uint16_t*>(src + 2 * i));
+            uint16x8_t w = vreinterpretq_u16_u8(vld1q_u8(src + 2 * i));
             uint8x8_t exp8 = vmovn_u16(vshrq_n_u16(w, 7));
             uint16x8_t sm16 = vorrq_u16(vandq_u16(vshrq_n_u16(w, 8), m80), vandq_u16(w, m7f));
             uint8x8_t sm8 = vmovn_u16(sm16);
@@ -270,6 +270,23 @@ void filter_field_split_fwd(const uint8_t* src, uint8_t* dst, size_t len, uint32
         for (size_t rem = n * 4; rem < len; ++rem) dst[rem] = src[rem];
         return;
     }
+    if (elem_bits == 64) {
+        size_t n = len / 8;
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t w;
+            std::memcpy(&w, src + 8 * i, 8);
+            dst[0 * n + i] = static_cast<uint8_t>((w >> 55) & 0xFF);
+            dst[1 * n + i] = static_cast<uint8_t>(((w >> 56) & 0x80) | ((w >> 48) & 0x7F));
+            dst[2 * n + i] = static_cast<uint8_t>((w >> 40) & 0xFF);
+            dst[3 * n + i] = static_cast<uint8_t>((w >> 32) & 0xFF);
+            dst[4 * n + i] = static_cast<uint8_t>((w >> 24) & 0xFF);
+            dst[5 * n + i] = static_cast<uint8_t>((w >> 16) & 0xFF);
+            dst[6 * n + i] = static_cast<uint8_t>((w >> 8) & 0xFF);
+            dst[7 * n + i] = static_cast<uint8_t>(w & 0xFF);
+        }
+        for (size_t rem = n * 8; rem < len; ++rem) dst[rem] = src[rem];
+        return;
+    }
     size_t pairs = len / 2;
     uint8_t* hi_dst = dst;
     uint8_t* lo_dst = dst + pairs;
@@ -298,7 +315,7 @@ void filter_field_split_inv(const uint8_t* src, uint8_t* dst, size_t len, uint32
             uint16x8_t exp_bits = vshlq_n_u16(e16, 7);
             uint16x8_t mant_bits = vandq_u16(sm16, m7f);
             uint16x8_t w = vorrq_u16(vorrq_u16(sign_bit, exp_bits), mant_bits);
-            vst1q_u16(reinterpret_cast<uint16_t*>(dst + 2 * i), w);
+            vst1q_u8(dst + 2 * i, vreinterpretq_u8_u16(w));
         }
 #endif
         for (; i < n; ++i) {
@@ -326,6 +343,23 @@ void filter_field_split_inv(const uint8_t* src, uint8_t* dst, size_t len, uint32
             std::memcpy(dst + 4 * i, &w, 4);
         }
         for (size_t rem = n * 4; rem < len; ++rem) dst[rem] = src[rem];
+        return;
+    }
+    if (elem_bits == 64) {
+        size_t n = len / 8;
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t w = ((static_cast<uint64_t>(src[1 * n + i]) & 0x80ULL) << 56) |
+                         (static_cast<uint64_t>(src[0 * n + i]) << 55) |
+                         ((static_cast<uint64_t>(src[1 * n + i]) & 0x7FULL) << 48) |
+                         (static_cast<uint64_t>(src[2 * n + i]) << 40) |
+                         (static_cast<uint64_t>(src[3 * n + i]) << 32) |
+                         (static_cast<uint64_t>(src[4 * n + i]) << 24) |
+                         (static_cast<uint64_t>(src[5 * n + i]) << 16) |
+                         (static_cast<uint64_t>(src[6 * n + i]) << 8) |
+                         static_cast<uint64_t>(src[7 * n + i]);
+            std::memcpy(dst + 8 * i, &w, 8);
+        }
+        for (size_t rem = n * 8; rem < len; ++rem) dst[rem] = src[rem];
         return;
     }
     size_t pairs = len / 2;
@@ -624,21 +658,24 @@ void p4_neon_decompress(const uint8_t* csrc, size_t clen, uint8_t* dst, size_t d
         uint8_t base = csrc[in_pos];
         uint8_t meta = csrc[in_pos + 1];
         uint32_t bits = meta & 0x0F;
+        if (bits > 8) return;
         size_t n_exc = (meta >> 4) & 0x0F;
+        size_t body_bytes = 16 * bits + 2 * n_exc;
+        if (in_pos + 2 + body_bytes > clen) return;
         in_pos += 2;
         p4_neon_unpack_128(csrc + in_pos, base, bits, dst + out_pos);
         in_pos += 16 * bits;
         for (size_t e = 0; e < n_exc; ++e) {
             uint8_t lane = csrc[in_pos + 2 * e];
             uint8_t val = csrc[in_pos + 2 * e + 1];
-            dst[out_pos + lane] = val;
+            if (lane < 128) dst[out_pos + lane] = val;
         }
         in_pos += 2 * n_exc;
         out_pos += 128;
     }
     if (out_pos < dlen && in_pos + 2 <= clen) {
-        size_t rem = csrc[in_pos + 1];
-        std::memcpy(dst + out_pos, csrc + in_pos + 2, std::min(rem, dlen - out_pos));
+        size_t rem = std::min<size_t>({static_cast<size_t>(csrc[in_pos + 1]), dlen - out_pos, clen - (in_pos + 2)});
+        std::memcpy(dst + out_pos, csrc + in_pos + 2, rem);
     }
 }
 
@@ -769,38 +806,52 @@ void huf0_decode_chunk(
     if (dlen == 0 || clen == 0) return;
     uint8_t mode = csrc[0];
     if (mode == 0) {
+        if (clen < 1 + dlen) throw std::runtime_error("Truncated HUF0 raw packet");
         std::memcpy(dst, csrc + 1, dlen);
         return;
     }
     if (mode == 5) {
+        if (clen < 2) throw std::runtime_error("Truncated HUF0 RLE packet");
         std::memset(dst, csrc[1], dlen);
         return;
     }
     if (mode == 1 || mode == 2) {
-        if (mode == 2) {
-            HUF_decompress4X_usingDTable(dst, dlen, csrc + 1, clen - 1, shared_tbl->dtable.data());
-        } else {
-            HUF_decompress1X_usingDTable(dst, dlen, csrc + 1, clen - 1, shared_tbl->dtable.data());
-        }
+        if (!shared_tbl || !shared_tbl->valid) throw std::runtime_error("Missing shared HUF0 table");
+        size_t res = (mode == 2)
+                         ? HUF_decompress4X_usingDTable(dst, dlen, csrc + 1, clen - 1, shared_tbl->dtable.data())
+                         : HUF_decompress1X_usingDTable(dst, dlen, csrc + 1, clen - 1, shared_tbl->dtable.data());
+        if (HUF_isError(res) || res != dlen) throw std::runtime_error("Invalid shared HUF0 packet");
         return;
     }
+    if (clen < 2) throw std::runtime_error("Truncated HUF0 local header");
     uint8_t hsz = csrc[1];
+    if (clen <= 2 + static_cast<size_t>(hsz)) throw std::runtime_error("Truncated HUF0 local table");
     local_dtable[0] = 12U | (1U << 8);
-    HUF_readDTableX2_wksp(local_dtable, csrc + 2, hsz, wksp_4k, 4096, 0);
+    if (HUF_isError(HUF_readDTableX2_wksp(local_dtable, csrc + 2, hsz, wksp_4k, 4096, 0))) {
+        throw std::runtime_error("Corrupt HUF0 local DTable");
+    }
     const uint8_t* payload = csrc + 2 + hsz;
     size_t plen = clen - 2 - hsz;
-    if (mode == 4) {
-        HUF_decompress4X_usingDTable(dst, dlen, payload, plen, local_dtable);
-    } else {
-        HUF_decompress1X_usingDTable(dst, dlen, payload, plen, local_dtable);
-    }
+    size_t res = (mode == 4)
+                     ? HUF_decompress4X_usingDTable(dst, dlen, payload, plen, local_dtable)
+                     : HUF_decompress1X_usingDTable(dst, dlen, payload, plen, local_dtable);
+    if (HUF_isError(res) || res != dlen) throw std::runtime_error("Invalid local HUF0 packet");
 }
 
 struct FseTable {
     std::vector<FSE_CTable> ctable;
     std::vector<uint8_t> header;
 
-    void build(const unsigned* counts, size_t total) {
+    void build(const unsigned* in_counts, size_t total, bool add_pseudocounts = false) {
+        if (total == 0) return;
+        unsigned adj_counts[256] = {};
+        const unsigned* counts = in_counts;
+        if (add_pseudocounts) {
+            // Add 1 pseudocount per symbol for shared layer tables so unseen bytes in held-out chunks never OOB!
+            for (size_t s = 0; s < 256; ++s) adj_counts[s] = in_counts[s] + 1U;
+            counts = adj_counts;
+            total += 256;
+        }
         unsigned max_sym = 255;
         while (max_sym && !counts[max_sym]) --max_sym;
         if (total < 3 || counts[max_sym] == total) return;
@@ -825,7 +876,7 @@ std::vector<uint8_t> fse_encode_chunk(const uint8_t* src, size_t len, const FseT
     if (!shared) {
         unsigned counts[256] = {};
         for (size_t i = 0; i < len; ++i) ++counts[src[i]];
-        local.build(counts, len);
+        local.build(counts, len, false);
     }
     const auto& table = shared ? *shared : local;
     if (!table.header.empty() && len >= 3) {
@@ -841,6 +892,7 @@ std::vector<uint8_t> fse_encode_chunk(const uint8_t* src, size_t len, const FseT
         }
     }
     std::vector<uint8_t> raw(1 + len);
+    raw[0] = 0;
     std::memcpy(raw.data() + 1, src, len);
     return raw;
 }
@@ -849,16 +901,19 @@ void fse_decode_chunk(const uint8_t* src, size_t len, uint8_t* dst, size_t dlen,
                       const FseTable* shared, uint8_t* workspace, std::vector<uint8_t>& scratch) {
     if (!dlen || !len) return;
     if (src[0] == 0) {
+        if (len < 1 + dlen) throw std::runtime_error("Truncated FSE raw packet");
         std::memcpy(dst, src + 1, dlen);
         return;
     }
     if (src[0] == 2) {
+        if (len < 2) throw std::runtime_error("Truncated FSE RLE packet");
         std::memset(dst, src[1], dlen);
         return;
     }
     const uint8_t* payload = src + 1;
     size_t size = len - 1;
     if (src[0] == 3) {
+        if (!shared || shared->header.empty()) throw std::runtime_error("Missing shared FSE table");
         // libzstd exposes the framed FSE decoder. Reattach the shared header in
         // thread-local scratch, so reconstruction time is included in throughput.
         scratch.resize(shared->header.size() + size);
@@ -1043,6 +1098,32 @@ void trit_pack5_decode(
     }
 }
 
+bool parse_zstd_codec(const std::string& name, int& level, bool& long27) {
+    long27 = false;
+    if (name == "zstd1") { level = 1; return true; }
+    if (name == "zstd3" || name == "zstd") { level = 3; return true; }
+    if (name == "zstd12") { level = 12; return true; }
+    if (name == "zstd19") { level = 19; return true; }
+    if (name == "zstd_long27" || name == "zstd19_long") { level = 19; long27 = true; return true; }
+    return false;
+}
+
+bool is_known_codec(const std::string& name, bool& apple_only) {
+    apple_only = (name == "lzbitmap" || name == "lzfse");
+    if (apple_only) return true;
+    if (name == "lz4" || name == "lz4_hc" || name == "huf0" || name == "fse" ||
+        name == "turbopfor" || name == "p4_neon" || name == "trit_pack5" || name == "trit_huf0") {
+        return true;
+    }
+    int zl = 3;
+    bool zlong = false;
+    return parse_zstd_codec(name, zl, zlong);
+}
+
+bool is_known_dict_mode(const std::string& dmode) {
+    return dmode == "none" || dmode == "layer_zdict" || dmode == "consensus_prefix" || dmode == "layer_shared_table";
+}
+
 // ---------------------------------------------------------------------------
 // 4. Unified Codec Context (handles ZDICT, prefix buffers, and shared HUF)
 // ---------------------------------------------------------------------------
@@ -1061,21 +1142,39 @@ struct PreparedCodecContext {
     std::vector<FseTable> fse;
 
     void configure_planes(const std::string& filter, uint32_t bits) {
-        if (filter == "field_split") planes = bits == 32 ? 4 : 2;
-        if (filter == "byte_shuffle") planes = std::max<uint32_t>(1, bits / 8);
+        if (filter == "field_split") planes = (bits == 64) ? 8 : ((bits == 32) ? 4 : 2);
+        if (filter == "byte_shuffle") planes = (bits >= 16) ? (bits / 8) : 4;
     }
 
     void train_zdict(const std::vector<std::vector<uint8_t>>& chunks,
                      const std::vector<size_t>& indices) {
-        if (indices.size() < 4) return;
+        if (indices.empty()) return;
         std::vector<uint8_t> samples;
         std::vector<size_t> sizes;
-        size_t count = std::min<size_t>(indices.size(), 32);
-        for (size_t k = 0; k < count; ++k) {
-            const auto& chunk = chunks[indices[stratified_index(k, count, indices.size())]];
-            if (chunk.size() < 64) continue;
-            samples.insert(samples.end(), chunk.begin(), chunk.end());
-            sizes.push_back(chunk.size());
+        if (indices.size() >= 4) {
+            size_t count = std::min<size_t>(indices.size(), 32);
+            for (size_t k = 0; k < count; ++k) {
+                const auto& chunk = chunks[indices[stratified_index(k, count, indices.size())]];
+                if (chunk.size() < 64) continue;
+                samples.insert(samples.end(), chunk.begin(), chunk.end());
+                sizes.push_back(chunk.size());
+            }
+        } else {
+            // Slice large expert/tensor chunks into >=8 virtual sub-blocks so single-sampled-chunk layers can train
+            size_t total_b = 0;
+            for (size_t idx : indices) total_b += chunks[idx].size();
+            if (total_b < 4096) return;
+            for (size_t idx : indices) {
+                const auto& chunk = chunks[idx];
+                size_t sub_cnt = std::max<size_t>(1, std::min<size_t>(8, chunk.size() / 512));
+                size_t sub_sz = chunk.size() / sub_cnt;
+                if (sub_sz < 64) continue;
+                for (size_t s = 0; s < sub_cnt; ++s) {
+                    size_t off = s * sub_sz;
+                    samples.insert(samples.end(), chunk.begin() + off, chunk.begin() + off + sub_sz);
+                    sizes.push_back(sub_sz);
+                }
+            }
         }
         if (sizes.size() < 4 || samples.size() < 4096) return;
         raw_dict_buf.resize(std::min<size_t>(32768, samples.size() / 2));
@@ -1093,7 +1192,10 @@ struct PreparedCodecContext {
 
     void train_tables(const std::vector<std::vector<uint8_t>>& chunks,
                       const std::vector<size_t>& indices) {
-        if (indices.size() < 2) return;
+        if (indices.empty()) return;
+        size_t total_b = 0;
+        for (size_t i : indices) total_b += chunks[i].size();
+        if (indices.size() < 2 && total_b < 512) return;
         if (codec == "huf0") huf.resize(planes);
         else fse.resize(planes);
         for (size_t p = 0; p < planes; ++p) {
@@ -1106,7 +1208,7 @@ struct PreparedCodecContext {
                 total += n;
             }
             if (codec == "huf0") huf[p].build(counts, total);
-            else fse[p].build(counts, total);
+            else fse[p].build(counts, total, true);
         }
     }
 
@@ -1134,8 +1236,20 @@ std::vector<uint8_t> compress_one_chunk(
     const PreparedCodecContext& ctx) {
     const std::string& c = ctx.codec;
     if (c == "lz4" || c == "lz4_hc") {
+        if (len > static_cast<size_t>(LZ4_MAX_INPUT_SIZE)) {
+            std::vector<uint8_t> raw(1 + len);
+            raw[0] = 0;
+            std::memcpy(raw.data() + 1, src, len);
+            return raw;
+        }
         int bound = LZ4_compressBound(static_cast<int>(len));
-        std::vector<uint8_t> out(1 + bound);
+        if (bound <= 0) {
+            std::vector<uint8_t> raw(1 + len);
+            raw[0] = 0;
+            std::memcpy(raw.data() + 1, src, len);
+            return raw;
+        }
+        std::vector<uint8_t> out(1 + static_cast<size_t>(bound));
         int csz = 0;
         if (ctx.dict_mode == "consensus_prefix" && !ctx.raw_dict_buf.empty()) {
             size_t dict_len = std::min<size_t>(ctx.raw_dict_buf.size(), 65536);
@@ -1177,8 +1291,8 @@ std::vector<uint8_t> compress_one_chunk(
         return out;
     }
 
-#ifdef __APPLE__
     if (c == "lzbitmap" || c == "lzfse") {
+#ifdef __APPLE__
         compression_algorithm algo = (c == "lzbitmap") ? COMPRESSION_LZBITMAP : COMPRESSION_LZFSE;
         std::vector<uint8_t> out(1 + len + 4096);
         size_t csz = compression_encode_buffer(out.data() + 1, out.size() - 1, src, len, nullptr, algo);
@@ -1191,8 +1305,10 @@ std::vector<uint8_t> compress_one_chunk(
         out[0] = 1;
         out.resize(1 + csz);
         return out;
-    }
+#else
+        throw std::invalid_argument("Codec '" + c + "' requires Apple libcompression (macOS/iOS)");
 #endif
+    }
 
     if (c == "huf0" || c == "fse") {
         const auto encode = [&](const uint8_t* data, size_t n, size_t plane, bool shared) {
@@ -1225,6 +1341,12 @@ std::vector<uint8_t> compress_one_chunk(
 
     if (c == "trit_huf0") {
         return trit_pack5_encode(src, len, true);
+    }
+
+    int zlvl = 3;
+    bool zlong = false;
+    if (!parse_zstd_codec(c, zlvl, zlong)) {
+        throw std::invalid_argument("Unknown codec: " + c);
     }
 
     // Zstandard variants (zstd1, zstd3, zstd12, zstd19, zstd_long27)
@@ -1290,6 +1412,7 @@ void decompress_and_unfilter_one(
     const std::string& filter_name,
     const PreparedCodecContext& ctx,
     ThreadDecodeScratch& scratch) {
+    if (raw_len == 0) return;
     bool needs_unfilter = (filter_name != "raw");
     if (needs_unfilter && scratch.filter_buf.size() < raw_len) {
         scratch.filter_buf.resize(raw_len);
@@ -1298,38 +1421,50 @@ void decompress_and_unfilter_one(
 
     const std::string& c = ctx.codec;
     if (c == "lz4" || c == "lz4_hc") {
+        if (clen == 0) throw std::runtime_error("Empty LZ4 packet");
         if (csrc[0] == 0) {
+            if (clen < 1 + raw_len) throw std::runtime_error("Truncated LZ4 raw packet");
             std::memcpy(codec_dst, csrc + 1, raw_len);
         } else if (ctx.dict_mode == "consensus_prefix" && !ctx.raw_dict_buf.empty()) {
             size_t dict_len = std::min<size_t>(ctx.raw_dict_buf.size(), 65536);
             const char* dict_ptr =
                 reinterpret_cast<const char*>(ctx.raw_dict_buf.data() + ctx.raw_dict_buf.size() - dict_len);
-            LZ4_decompress_safe_usingDict(
+            int dsz = LZ4_decompress_safe_usingDict(
                 reinterpret_cast<const char*>(csrc + 1), reinterpret_cast<char*>(codec_dst),
                 static_cast<int>(clen - 1), static_cast<int>(raw_len), dict_ptr, static_cast<int>(dict_len));
+            if (dsz < 0 || static_cast<size_t>(dsz) != raw_len) {
+                throw std::runtime_error("Invalid LZ4 dict packet");
+            }
         } else {
-            LZ4_decompress_safe(
+            int dsz = LZ4_decompress_safe(
                 reinterpret_cast<const char*>(csrc + 1), reinterpret_cast<char*>(codec_dst),
                 static_cast<int>(clen - 1), static_cast<int>(raw_len));
+            if (dsz < 0 || static_cast<size_t>(dsz) != raw_len) {
+                throw std::runtime_error("Invalid LZ4 packet");
+            }
         }
-    }
+    } else if (c == "lzbitmap" || c == "lzfse") {
 #ifdef __APPLE__
-    else if (c == "lzbitmap" || c == "lzfse") {
+        if (clen == 0) throw std::runtime_error("Empty Apple compression packet");
         if (csrc[0] == 0) {
+            if (clen < 1 + raw_len) throw std::runtime_error("Truncated Apple compression raw packet");
             std::memcpy(codec_dst, csrc + 1, raw_len);
         } else {
             compression_algorithm algo = (c == "lzbitmap") ? COMPRESSION_LZBITMAP : COMPRESSION_LZFSE;
             compression_decode_buffer(codec_dst, raw_len, csrc + 1, clen - 1, nullptr, algo);
         }
-    }
+#else
+        throw std::invalid_argument("Codec '" + c + "' requires Apple libcompression (macOS/iOS)");
 #endif
-    else if (c == "huf0" || c == "fse") {
-        size_t planes = clen && csrc[0] == 6 ? ctx.planes : 1;
+    } else if (c == "huf0" || c == "fse") {
+        size_t planes = (clen && csrc[0] == 6) ? ctx.planes : 1;
         size_t offset = planes > 1 ? 1 + (planes - 1) * 4 : 0;
+        if (offset > clen) throw std::runtime_error("Truncated multi-plane packet header");
         size_t n = raw_len / planes;
         for (size_t p = 0; p < planes; ++p) {
             uint32_t size = static_cast<uint32_t>(clen - offset);
             if (p + 1 < planes) std::memcpy(&size, csrc + 1 + p * 4, 4);
+            if (offset + size > clen) throw std::runtime_error("Truncated multi-plane packet payload");
             if (c == "huf0") {
                 huf0_decode_chunk(csrc + offset, size, codec_dst + p * n, n,
                                   ctx.huf.empty() ? nullptr : &ctx.huf[p],
@@ -1347,13 +1482,22 @@ void decompress_and_unfilter_one(
         trit_pack5_decode(csrc, clen, codec_dst, raw_len, scratch.wksp_16k.data(), scratch.local_huf_dtable.data(),
                           scratch.trit_buf);
     } else {
+        int zlvl = 3;
+        bool zlong = false;
+        if (!parse_zstd_codec(c, zlvl, zlong)) {
+            throw std::invalid_argument("Unknown codec: " + c);
+        }
+        size_t dsz = 0;
         if (ctx.ddict) {
-            ZSTD_decompress_usingDDict(scratch.zstd_dctx, codec_dst, raw_len, csrc, clen, ctx.ddict);
+            dsz = ZSTD_decompress_usingDDict(scratch.zstd_dctx, codec_dst, raw_len, csrc, clen, ctx.ddict);
         } else if (ctx.dict_mode == "consensus_prefix" && !ctx.raw_dict_buf.empty()) {
             ZSTD_DCtx_refPrefix(scratch.zstd_dctx, ctx.raw_dict_buf.data(), ctx.raw_dict_buf.size());
-            ZSTD_decompressDCtx(scratch.zstd_dctx, codec_dst, raw_len, csrc, clen);
+            dsz = ZSTD_decompressDCtx(scratch.zstd_dctx, codec_dst, raw_len, csrc, clen);
         } else {
-            ZSTD_decompressDCtx(scratch.zstd_dctx, codec_dst, raw_len, csrc, clen);
+            dsz = ZSTD_decompressDCtx(scratch.zstd_dctx, codec_dst, raw_len, csrc, clen);
+        }
+        if (ZSTD_isError(dsz) || dsz != raw_len) {
+            throw std::runtime_error("ZSTD decompress failed");
         }
     }
 
@@ -1362,26 +1506,43 @@ void decompress_and_unfilter_one(
     }
 }
 
-bool parse_zstd_codec(const std::string& name, int& level, bool& long27) {
-    long27 = false;
-    if (name == "zstd1") { level = 1; return true; }
-    if (name == "zstd3" || name == "zstd") { level = 3; return true; }
-    if (name == "zstd12") { level = 12; return true; }
-    if (name == "zstd19") { level = 19; return true; }
-    if (name == "zstd_long27" || name == "zstd19_long") { level = 19; long27 = true; return true; }
-    return false;
-}
-
 bool is_compatible_dict_codec(const std::string& dict_mode, const std::string& codec_name, const std::string& chunk_lbl) {
     if (dict_mode == "none") return true;
     int zl = 3;
     bool zlong = false;
     bool is_zstd = parse_zstd_codec(codec_name, zl, zlong);
-    if (chunk_lbl == "layer") return false;  // Layer slab has nothing left to amortize across
+    if (chunk_lbl == "layer" || chunk_lbl == "layer_slab") return false;  // Layer slab has nothing left to amortize across
     if (dict_mode == "layer_zdict") return is_zstd && !zlong;
     if (dict_mode == "consensus_prefix") return (codec_name == "lz4" || codec_name == "lz4_hc" || (is_zstd && !zlong));
     if (dict_mode == "layer_shared_table") return (codec_name == "huf0" || codec_name == "fse");
     return false;
+}
+
+size_t parse_fixed_chunk_bytes(const std::string& s) {
+    if (s.empty()) return 0;
+    size_t pos = 0;
+    uint64_t val = 0;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        uint64_t digit = static_cast<uint64_t>(s[pos] - '0');
+        if (val > (UINT64_MAX - digit) / 10ULL) return 0;
+        val = val * 10ULL + digit;
+        pos++;
+    }
+    if (pos == 0 || val == 0) return 0;
+    std::string suf;
+    suf.reserve(s.size() - pos);
+    for (size_t i = pos; i < s.size(); ++i) {
+        char ch = s[i];
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        suf.push_back(ch);
+    }
+    uint64_t mult = 0;
+    if (suf.empty() || suf == "b") mult = 1ULL;
+    else if (suf == "k" || suf == "kb" || suf == "kib") mult = 1024ULL;
+    else if (suf == "m" || suf == "mb" || suf == "mib") mult = 1024ULL * 1024ULL;
+    else return 0;
+    if (val > (1ULL << 30) / mult) return 0;  // cap fixed chunks at 1 GiB
+    return static_cast<size_t>(val * mult);
 }
 
 struct ChunkCorpus {
@@ -1396,21 +1557,17 @@ ChunkCorpus build_chunk_corpus(
     const std::vector<TensorDescriptor>& tensors,
     const std::string& chunk_label,
     size_t max_bytes) {
+    size_t fixed_sz = parse_fixed_chunk_bytes(chunk_label);
+    const bool is_tensor = chunk_label == "tensor";
+    const bool expert = chunk_label == "expert" || chunk_label == "expert_bundle";
+    const bool layer = chunk_label == "layer" || chunk_label == "layer_slab";
+    if (fixed_sz == 0 && !is_tensor && !expert && !layer) {
+        throw std::invalid_argument("Unknown chunk label: " + chunk_label);
+    }
+
     ChunkCorpus corp{};
     if (tensors.empty()) return corp;
 
-    auto parse_fixed_bytes = [](const std::string& s) -> size_t {
-        if (s == "256" || s == "256b") return 256;
-        if (s == "512" || s == "512b") return 512;
-        if (s == "1k" || s == "1kb" || s == "1024") return 1024;
-        if (s == "4k" || s == "4kb" || s == "4096") return 4096;
-        if (s == "16k" || s == "16kb" || s == "16384") return 16384;
-        if (s == "64k" || s == "64kb" || s == "65536") return 65536;
-        if (s == "256k" || s == "256kb" || s == "262144") return 262144;
-        return 0;
-    };
-
-    size_t fixed_sz = parse_fixed_bytes(chunk_label);
     uint32_t elem_bits = logical_bit_width(tensors[0].dtype);
 
     auto stride_bytes_for = [&](const TensorDescriptor& td) -> size_t {
@@ -1419,8 +1576,6 @@ ChunkCorpus build_chunk_corpus(
         return std::max<size_t>(1, static_cast<size_t>((td.cols * elem_bits) / 8));
     };
 
-    const bool expert = chunk_label == "expert" || chunk_label == "expert_bundle";
-    const bool layer = chunk_label == "layer" || chunk_label == "layer_slab";
     std::map<std::pair<int32_t, int32_t>, size_t> bundles;
     uint64_t total = 0;
     for (const auto& td : tensors) total += td.byte_length;
@@ -1462,6 +1617,7 @@ ChunkCorpus build_chunk_corpus(
                 corp.total_raw_bytes += take;
                 budget -= take;
             }
+            v.evict_pages();
         } else {
             TensorSample sample(td, budget);
             size_t idx;
@@ -1476,6 +1632,7 @@ ChunkCorpus build_chunk_corpus(
             auto& chunk = corp.chunks[idx];
             chunk.insert(chunk.end(), sample.data(), sample.data() + sample.size());
             corp.total_raw_bytes += sample.size();
+            sample.evict_pages();
         }
     }
     for (size_t i = 0; i < corp.chunks.size(); ++i)
@@ -1552,10 +1709,35 @@ std::vector<uint8_t> test_filter_codec_roundtrip(
 std::vector<CodecBenchmarkPoint> run_probe_p7(
     const std::vector<TensorDescriptor>& tensors,
     const P7SweepConfig& cfg) {
+    for (const auto& dmode : cfg.dict_modes) {
+        if (!is_known_dict_mode(dmode)) {
+            throw std::invalid_argument("Unknown dict_mode: " + dmode);
+        }
+    }
+    for (const auto& codec : cfg.codecs) {
+        bool apple_only = false;
+        if (!is_known_codec(codec, apple_only)) {
+            throw std::invalid_argument("Unknown codec: " + codec);
+        }
+    }
+    for (const auto& chunk_lbl : cfg.chunks) {
+        size_t fixed_sz = parse_fixed_chunk_bytes(chunk_lbl);
+        if (fixed_sz == 0 && chunk_lbl != "tensor" && chunk_lbl != "expert" &&
+            chunk_lbl != "expert_bundle" && chunk_lbl != "layer" && chunk_lbl != "layer_slab") {
+            throw std::invalid_argument("Unknown chunk label: " + chunk_lbl);
+        }
+    }
+
     std::vector<CodecBenchmarkPoint> results;
     if (tensors.empty()) return results;
 
     uint32_t elem_bits = logical_bit_width(tensors[0].dtype);
+    uint64_t full_group_bytes = 0;
+    std::map<int32_t, uint64_t> full_layer_bytes;
+    for (const auto& td : tensors) {
+        full_group_bytes += td.byte_length;
+        full_layer_bytes[td.layer_idx] += td.byte_length;
+    }
 
     for (const auto& chunk_lbl : cfg.chunks) {
         ChunkCorpus corp = build_chunk_corpus(tensors, chunk_lbl, cfg.max_eval_bytes);
@@ -1580,7 +1762,9 @@ std::vector<CodecBenchmarkPoint> run_probe_p7(
             }
 
             for (const auto& codec : cfg.codecs) {
-                // Skip zstd19 on huge slabs unless explicitly zstd_long27 or small corpus to keep sweep fast
+#ifndef __APPLE__
+                if (codec == "lzbitmap" || codec == "lzfse") continue;
+#endif
                 for (const auto& dmode : cfg.dict_modes) {
                     if (!is_compatible_dict_codec(dmode, codec, chunk_lbl)) continue;
 
@@ -1611,9 +1795,15 @@ std::vector<CodecBenchmarkPoint> run_probe_p7(
                         if (corp.layers[j] >= 0) layers.insert(corp.layers[j]);
                     }
 
-                    // Layer-local dictionaries must be trained, charged and used
-                    // separately. Layers too small to train use ordinary packets.
-                    uint64_t shared_bytes = ctx.shared_bytes_overhead();
+                    // Layer-local dictionaries are trained per layer and amortized proportionally
+                    // to the fraction of that layer evaluated in `selected` (1.0x when unsampled!).
+                    uint64_t shared_bytes = 0;
+                    if (ctx.shared_bytes_overhead() > 0 && active_raw_bytes > 0) {
+                        double g_frac = static_cast<double>(active_raw_bytes) /
+                                        static_cast<double>(std::max<uint64_t>(active_raw_bytes, full_group_bytes));
+                        shared_bytes = std::max<uint64_t>(
+                            1, static_cast<uint64_t>(std::llround(static_cast<double>(ctx.shared_bytes_overhead()) * g_frac)));
+                    }
                     std::map<int32_t, PreparedCodecContext> contexts;
                     std::vector<const PreparedCodecContext*> chunk_ctx(eval_chunk_count, &ctx);
                     if (dmode == "layer_shared_table" || dmode == "layer_zdict") {
@@ -1627,7 +1817,15 @@ std::vector<CodecBenchmarkPoint> run_probe_p7(
                             local.zstd_level = ctx.zstd_level;
                             if (dmode == "layer_shared_table") local.train_tables(filtered_chunks, indices);
                             else local.train_zdict(filtered_chunks, indices);
-                            shared_bytes += local.shared_bytes_overhead();
+                            size_t raw_ovh = local.shared_bytes_overhead();
+                            if (raw_ovh > 0) {
+                                uint64_t layer_sampled = 0;
+                                for (size_t ci : indices) layer_sampled += filtered_chunks[ci].size();
+                                uint64_t layer_full = std::max<uint64_t>(layer_sampled, full_layer_bytes[layer]);
+                                double frac = static_cast<double>(layer_sampled) / static_cast<double>(std::max<uint64_t>(1, layer_full));
+                                shared_bytes += std::max<uint64_t>(
+                                    1, static_cast<uint64_t>(std::llround(static_cast<double>(raw_ovh) * frac)));
+                            }
                         }
                         if (!shared_bytes) continue;
                         for (size_t i = 0; i < eval_chunk_count; ++i)
@@ -1721,7 +1919,12 @@ std::vector<CodecBenchmarkPoint> run_probe_p7(
 
                     uint64_t logical_elems = logical_element_count(active_raw_bytes, tensors[0].dtype);
                     double ratio = total_comp_bytes ? static_cast<double>(active_raw_bytes) / total_comp_bytes : 1.0;
-                    double eff_bpw = logical_elems ? (static_cast<double>(total_comp_bytes) * 8.0) / logical_elems : 8.0;
+                    double base_bpw = (tensors[0].physical_bpw > 0.0)
+                                          ? tensors[0].physical_bpw
+                                          : static_cast<double>(elem_bits);
+                    double eff_bpw = (tensors[0].physical_bpw > 0.0 && active_raw_bytes > 0)
+                                         ? ((static_cast<double>(total_comp_bytes) / static_cast<double>(active_raw_bytes)) * base_bpw)
+                                         : (logical_elems ? (static_cast<double>(total_comp_bytes) * 8.0) / logical_elems : base_bpw);
 
                     auto calc_net_io = [&](double decomp_gbps) -> double {
                         if (decomp_gbps <= 0.0 || cfg.disk_bw_gbps <= 0.0) return 0.0;
@@ -1750,6 +1953,7 @@ std::vector<CodecBenchmarkPoint> run_probe_p7(
                     pt.net_io_1t_gbps = calc_net_io(gbps_1t);
                     pt.net_io_nt_gbps = calc_net_io(gbps_nt);
                     pt.io_accelerating = (pt.net_io_1t_gbps > cfg.disk_bw_gbps);
+                    pt.io_accelerating_nt = (pt.net_io_nt_gbps > cfg.disk_bw_gbps);
                     pt.bit_exact_verified = verified;
                     results.push_back(std::move(pt));
                 }

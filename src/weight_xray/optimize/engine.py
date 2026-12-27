@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 from weight_xray import _wxray_core
-from weight_xray.catalog import CheckpointCatalog, TensorMeta, load_checkpoint_catalog
+from weight_xray.catalog import CheckpointCatalog, EquivalenceGroup, TensorMeta, load_checkpoint_catalog
 from weight_xray.optimize.ir_xray_arm64 import compile_and_xray_arm64
 from weight_xray.optimize.ir_xray_metal import compile_and_xray_metal
 from weight_xray.optimize.manifest import OptimizerManifest, load_optimizer_manifest
@@ -26,6 +29,26 @@ from weight_xray.render_xray import (
 )
 from weight_xray.runner import analyze_equivalence_group
 from weight_xray.sim_dsl import tensor_meta_to_native_dict
+
+
+def _resolve_target_group(matched: list[EquivalenceGroup], pattern: str) -> EquivalenceGroup:
+    if len(matched) == 1:
+        return matched[0]
+    dtypes = sorted({g.logical_dtype for g in matched})
+    if len(dtypes) > 1:
+        raise ValueError(
+            f"Pattern {pattern!r} matched {len(matched)} groups across incompatible dtypes {dtypes}; "
+            "narrow --match / tensor_group to a single logical dtype."
+        )
+    merged_tensors = [t for g in matched for t in g.tensors]
+    return EquivalenceGroup(
+        pattern=pattern,
+        role=matched[0].role,
+        logical_dtype=matched[0].logical_dtype,
+        tensors=merged_tensors,
+        coupled_weight_pattern=matched[0].coupled_weight_pattern,
+        quant_block_size=matched[0].quant_block_size,
+    )
 
 
 def _build_adversarial_and_sampled_suite(
@@ -95,6 +118,7 @@ def build_initial_synthesis_prompt(
     baseline_code: str,
     backend: str,
 ) -> list[dict[str, str]]:
+    fence_lang = "metal" if backend == "metal" else "cpp"
     if backend == "metal":
         abi_spec = (
             "Write a Metal Shading Language (.metal) compute kernel named "
@@ -134,7 +158,7 @@ def build_initial_synthesis_prompt(
         if avail_toks > 0:
             trimmed = truncate_text_to_tokens(baseline_code, avail_toks, tok_path)
             if trimmed:
-                user_msg += f"\n[BASELINE KERNEL]\n```cpp\n{trimmed}\n```\n"
+                user_msg += f"\n[BASELINE KERNEL]\n```{fence_lang}\n{trimmed}\n```\n"
 
     return [
         {
@@ -157,8 +181,8 @@ def evaluate_neon_candidate_4stage(
     full_descs: list[dict[str, Any]],
     manifest: OptimizerManifest,
 ) -> dict[str, Any]:
-    """Runs Stages 1, 2, 3, and 4 sequentially on an ARM64 NEON candidate."""
-    # Stage 1: Compile & ARM64 Assembly X-Ray
+    """Runs Stages 1, 2, 3, and 4 sequentially on an ARM64 NEON (or host SIMD) candidate."""
+    # Stage 1: Compile & Host SIMD Assembly X-Ray
     ir_rep = compile_and_xray_arm64(candidate_code, work_dir, stem=stem)
     record: dict[str, Any] = {
         "backend": "neon",
@@ -298,11 +322,29 @@ def evaluate_metal_candidate_4stage(
     record["stage4_full_sha256_ok"] = bool(s4["ok"] and s4["sha256_verified"])
     record["effective_bpw"] = float(s4["effective_bpw"])
     record["warm_unpack_gbps"] = float(s4["warm_unpack_gbps"])
+    record["cold_unpack_gbps"] = float(s4.get("cold_unpack_gbps", s4["warm_unpack_gbps"]))
     record["avg_unpack_us"] = float(s4["avg_unpack_us"])
+    record["total_raw_bytes"] = int(s4.get("total_raw_bytes", 0))
+    record["total_packed_bytes"] = int(s4.get("total_packed_bytes", 0))
+    record["gb_saved"] = max(0.0, (record["total_raw_bytes"] - record["total_packed_bytes"]) / 1e9)
     record["sha256"] = s4["raw_sha256"]
-    record["objectives_met"] = bool(
-        record["stage4_full_sha256_ok"] and record["effective_bpw"] <= manifest.objectives.target_max_bpw
-    )
+
+    obj = manifest.objectives
+    meets_bpw = record["effective_bpw"] <= obj.target_max_bpw
+    meets_speed = record["warm_unpack_gbps"] >= obj.min_neon_unpack_gbps
+    record["objectives_met"] = bool(record["stage4_full_sha256_ok"] and meets_bpw and meets_speed)
+    if not record["objectives_met"]:
+        reasons = []
+        if not meets_bpw:
+            reasons.append(f"effective_bpw={record['effective_bpw']:.3f} > target {obj.target_max_bpw:.3f}")
+        if not meets_speed:
+            reasons.append(f"warm_unpack_gbps={record['warm_unpack_gbps']:.1f} < target {obj.min_neon_unpack_gbps:.1f}")
+        record["feedback"] = (
+            f"{mtl_rep.to_xray_text()}\n[STAGE 3/4 PERFORMANCE FEEDBACK] Bit-exact SHA-256 PASSED, "
+            f"but objectives missed: {'; '.join(reasons)}."
+        )
+    else:
+        record["feedback"] = "ALL 4 STAGES & OBJECTIVES PASSED."
     return record
 
 
@@ -321,6 +363,7 @@ async def _run_async_llm_candidates(
     work_root = output_dir / "candidates"
 
     backend = "metal" if manifest.target_backend == "metal" else "neon"
+    lang_hint = "metal" if backend == "metal" else "cpp"
 
     async def worker(slot_id: int) -> dict[str, Any]:
         messages = build_initial_synthesis_prompt(manifest, xray_digest, baseline_code, backend)
@@ -329,8 +372,8 @@ async def _run_async_llm_candidates(
 
         for r_idx in range(max_rounds):
             async with sem:
-                reply_text, llm_meta = await query_proposer_async(manifest.proposer, messages)
-            code = extract_code_block(reply_text)
+                reply_text, llm_meta = await query_proposer_async(manifest.proposer, messages, lang_hint=lang_hint)
+            code = extract_code_block(reply_text, lang_hint=lang_hint)
             c_dir = work_root / f"cand_{slot_id:02d}_r{r_idx}"
             if backend == "metal":
                 ev = await asyncio.to_thread(
@@ -406,15 +449,22 @@ def verify_local_kernel(
     verification harness on locally authored C++/NEON (and optional .metal) kernel files without requiring
     an optimizer.json manifest or external LLM server.
     """
-    import tempfile
-
     t_start = time.monotonic()
+    cpp_file = Path(cpp_path).expanduser().resolve()
+    if not cpp_file.is_file():
+        raise FileNotFoundError(f"C++ kernel source file does not exist: {cpp_file}")
+    mtl_file: Path | None = None
+    if metal_path is not None:
+        mtl_file = Path(metal_path).expanduser().resolve()
+        if not mtl_file.is_file():
+            raise FileNotFoundError(f"Metal shader file does not exist: {mtl_file}")
+
     catalog = load_checkpoint_catalog(checkpoint_path)
     matched = catalog.match_groups(tensor_group)
     if not matched:
         raise ValueError(f"No tensor groups matched pattern: {tensor_group!r}")
 
-    grp = matched[0]
+    grp = _resolve_target_group(matched, tensor_group)
     probes, _ = analyze_equivalence_group(
         catalog,
         grp,
@@ -425,16 +475,8 @@ def verify_local_kernel(
     stage2_descs = [tensor_meta_to_native_dict(t) for t in stage2_tensors]
     full_descs = [tensor_meta_to_native_dict(t) for t in grp.tensors]
 
-    if output_dir is not None:
-        work_dir = Path(output_dir).expanduser().resolve()
-        work_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        work_dir = Path(tempfile.mkdtemp(prefix="wxray_verify_kernel_"))
-
-    cpp_file = Path(cpp_path).expanduser().resolve()
     cpp_code = cpp_file.read_text(encoding="utf-8")
-
-    backend = "metal" if metal_path is not None else "neon"
+    backend = "metal" if mtl_file is not None else "neon"
     manifest = OptimizerManifest(
         version=2,
         target_backend=backend,
@@ -449,38 +491,49 @@ def verify_local_kernel(
         },
     )
 
-    if metal_path is not None:
-        mtl_file = Path(metal_path).expanduser().resolve()
-        mtl_code = mtl_file.read_text(encoding="utf-8")
-        ev = evaluate_metal_candidate_4stage(
-            packer_c_code=cpp_code,
-            metal_code=mtl_code,
-            work_dir=work_dir,
-            stem=mtl_file.stem,
-            stage2_descs=stage2_descs,
-            full_descs=full_descs,
-            manifest=manifest,
-        )
-    else:
-        ev = evaluate_neon_candidate_4stage(
-            candidate_code=cpp_code,
-            work_dir=work_dir,
-            stem=cpp_file.stem,
-            stage2_descs=stage2_descs,
-            full_descs=full_descs,
-            manifest=manifest,
-        )
+    with ExitStack() as stack:
+        if output_dir is not None:
+            work_dir = Path(output_dir).expanduser().resolve()
+            work_dir.mkdir(parents=True, exist_ok=True)
+            keep_artifacts = True
+        else:
+            work_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="wxray_verify_kernel_")))
+            keep_artifacts = False
 
-    ev["checkpoint"] = str(catalog.path)
-    ev["tensor_group"] = grp.pattern
-    ev["tensor_count"] = grp.tensor_count
-    ev["whole_checkpoint_before_bytes"] = catalog.total_bytes
-    saved_b = max(0, int(ev.get("total_raw_bytes", 0)) - int(ev.get("total_packed_bytes", 0)))
-    ev["whole_checkpoint_after_bytes"] = max(0, catalog.total_bytes - saved_b)
-    ev["whole_checkpoint_ram_saved_pct"] = round(100.0 * saved_b / max(1, catalog.total_bytes), 2)
-    ev["work_dir"] = str(work_dir)
-    ev["elapsed_sec"] = round(time.monotonic() - t_start, 3)
-    (work_dir / "eval_result.json").write_text(json.dumps(ev, indent=2), encoding="utf-8")
+        if mtl_file is not None:
+            mtl_code = mtl_file.read_text(encoding="utf-8")
+            ev = evaluate_metal_candidate_4stage(
+                packer_c_code=cpp_code,
+                metal_code=mtl_code,
+                work_dir=work_dir,
+                stem=mtl_file.stem,
+                stage2_descs=stage2_descs,
+                full_descs=full_descs,
+                manifest=manifest,
+            )
+        else:
+            ev = evaluate_neon_candidate_4stage(
+                candidate_code=cpp_code,
+                work_dir=work_dir,
+                stem=cpp_file.stem,
+                stage2_descs=stage2_descs,
+                full_descs=full_descs,
+                manifest=manifest,
+            )
+
+        ev["checkpoint"] = str(catalog.path)
+        ev["tensor_group"] = grp.pattern
+        ev["tensor_count"] = grp.tensor_count
+        ev["whole_checkpoint_before_bytes"] = catalog.total_bytes
+        saved_b = max(0, int(ev.get("total_raw_bytes", 0)) - int(ev.get("total_packed_bytes", 0)))
+        ev["whole_checkpoint_after_bytes"] = max(0, catalog.total_bytes - saved_b)
+        ev["whole_checkpoint_ram_saved_pct"] = round(100.0 * saved_b / max(1, catalog.total_bytes), 2)
+        ev["work_dir"] = str(work_dir) if keep_artifacts else None
+        if not keep_artifacts:
+            ev.pop("dylib_path", None)
+        ev["elapsed_sec"] = round(time.monotonic() - t_start, 3)
+        if keep_artifacts:
+            (work_dir / "eval_result.json").write_text(json.dumps(ev, indent=2), encoding="utf-8")
     return ev
 
 
@@ -492,6 +545,8 @@ def run_optimize_engine(
     local_cpp_path: str | Path | None = None,
     local_metal_path: str | Path | None = None,
 ) -> dict[str, Any]:
+    if max_rounds < 1:
+        raise ValueError(f"max_rounds must be >= 1, got {max_rounds}")
     t_start = time.monotonic()
     manifest = load_optimizer_manifest(manifest_path)
     out_path = Path(output_dir).expanduser().resolve()
@@ -502,7 +557,8 @@ def run_optimize_engine(
     if not matched:
         raise ValueError(f"No tensor groups matched tensor_group={manifest.tensor_group!r}")
 
-    grp = matched[0]
+    grp = _resolve_target_group(matched, manifest.tensor_group)
+    opt_codecs = ["lz4", "lzbitmap", "huf0", "zstd19"] if sys.platform == "darwin" else ["lz4", "huf0", "zstd19"]
     probes, diag = analyze_equivalence_group(
         catalog,
         grp,
@@ -510,13 +566,14 @@ def run_optimize_engine(
         full=False,
         p7_chunks=["16k", "expert"],
         p7_filters=["raw", "bitshuffle", "col_xor"],
-        p7_codecs=["lz4", "lzbitmap", "huf0", "zstd19"],
+        p7_codecs=opt_codecs,
         p7_dicts=["none", "consensus_prefix", "layer_shared_table"],
     )
+    digest_max_tokens = min(2400, max(256, int(manifest.proposer.max_prompt_tokens * 0.68)))
     xray_digest = render_xray_digest(
         catalog,
         [(grp, probes, diag)],
-        max_tokens=2400,
+        max_tokens=digest_max_tokens,
         tokenizer_path=manifest.proposer.tokenizer_path,
     )
     (out_path / "xray_digest.md").write_text(xray_digest, encoding="utf-8")
@@ -532,9 +589,13 @@ def run_optimize_engine(
     evaluations: list[dict[str, Any]] = []
     if local_cpp_path is not None:
         cpp_file = Path(local_cpp_path).expanduser().resolve()
+        if not cpp_file.is_file():
+            raise FileNotFoundError(f"C++ kernel source file does not exist: {cpp_file}")
         cpp_code = cpp_file.read_text(encoding="utf-8")
         if local_metal_path is not None:
             mtl_file = Path(local_metal_path).expanduser().resolve()
+            if not mtl_file.is_file():
+                raise FileNotFoundError(f"Metal shader file does not exist: {mtl_file}")
             ev_local = evaluate_metal_candidate_4stage(
                 cpp_code,
                 mtl_file.read_text(encoding="utf-8"),
@@ -568,7 +629,9 @@ def run_optimize_engine(
                 manifest,
             )
             evaluations.append(ev_neon)
-        if manifest.target_backend in ("metal", "metal_or_neon"):
+        if manifest.target_backend == "metal" or (
+            manifest.target_backend == "metal_or_neon" and sys.platform == "darwin"
+        ):
             ev_mtl = evaluate_metal_candidate_4stage(
                 REFERENCE_NEON_LUT2_SOURCE,
                 REFERENCE_METAL_LUT2_SOURCE,

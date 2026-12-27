@@ -174,29 +174,35 @@ Codecs are flagged as **I/O-Accelerating** ($\text{BW}_{\text{eff}} > \text{BW}_
 
 ```bash
 # 1. Global checkpoint byte-budget & ranked compression opportunity digest
-weight-xray scan <checkpoint_path> [--sample | --full] [--format xray|json]
+wxray scan <checkpoint_path> [--sample | --full] [--format xray|json] [--json-output report.json]
 
-# 2. Deep statistical probe suite (P1-P6) on specific tensor equivalence groups
-weight-xray inspect <checkpoint_path> \
+# 2. High-compression quantization suitability (P8) & RCO target-RAM mixed-precision planner
+wxray advise <checkpoint_path> [--target-ram-gb 16] [--kv-reserve-gb 2.5] [--allow-entropy-coding] [--full]
+
+# 3. Deep statistical probe suite (P1-P8) on specific tensor equivalence groups
+wxray inspect <checkpoint_path> \
   --match "layers.*.experts.*.scales" \
-  --probes P1,P2,P3,P4,P5,P6 \
-  [--couple-weights "layers.*.experts.*.weight"]
+  --probes P1,P2,P3,P4,P5,P6,P8 \
+  [--couple-weights "layers.*.experts.*.weight"] [--allow-permutations]
 
-# 3. Multi-chunk filter x codec empirical matrix & live CPU I/O benchmark (P7)
-weight-xray codecs <checkpoint_path> \
+# 4. Multi-chunk filter x codec empirical matrix & live CPU I/O benchmark (P7)
+wxray codecs <checkpoint_path> \
   --match "layers.*.experts.*.scales" \
   --chunks 4k,16k,256k,expert,layer \
   --filters raw,field_split,byte_shuffle,bitshuffle,col_xor \
-  --codecs lz4,lzbitmap,lzfse,huf0,turbopfor,zstd1,zstd3,zstd19 \
-  --with-dict none,layer_zdict,consensus_prefix \
+  --codecs lz4,huf0,fse,turbopfor,zstd1,zstd3,zstd19 \
+  --with-dict none,layer_zdict,consensus_prefix,layer_shared_table \
   --disk-bw-gbps 7.5 \
   --threads 1,4
 
-# 4. Fast composable DSL simulator for exact byte counts, alignment slack & tail bounds
-weight-xray sim <checkpoint_path> --spec candidate_pipeline.json [--full] [--verify-sha256]
+# 5. Fast composable DSL simulator for exact byte counts, alignment slack & tail bounds
+wxray sim <checkpoint_path> [candidate_pipeline.json | --spec candidate_pipeline.json] [--full] [--verify-sha256]
 
-# 5. Closed-loop LLM codec + Metal/NEON unpack kernel synthesis engine (*-xray parity)
-weight-xray optimize-engine optimizer.json --output runs/e8m0_codec_r1
+# 6. Direct 4-stage hardware kernel verifier for locally authored C++/NEON or Metal files
+wxray verify-kernel <checkpoint_path> --match "layers.*.scales" --cpp kernel.cpp [--metal kernel.metal]
+
+# 7. Closed-loop LLM codec + Metal/NEON unpack kernel synthesis engine (*-xray parity)
+wxray optimize-engine optimizer.json --output runs/e8m0_codec_r1 [--dry-run-reference]
 ```
 
 ---

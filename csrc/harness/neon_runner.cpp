@@ -3,6 +3,8 @@
 #include "core/thread_pool.hpp"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -10,14 +12,32 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
+#include <cstdio>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <tuple>
 #include <vector>
 
 namespace wxray {
 
+std::mutex& dl_and_fork_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 namespace {
+
+struct DlHandleGuard {
+    void* h = nullptr;
+    ~DlHandleGuard() {
+        if (h) {
+            std::lock_guard<std::mutex> lk(dl_and_fork_mutex());
+            ::dlclose(h);
+        }
+    }
+};
 
 using PackFn = size_t (*)(
     const uint8_t* raw_in,
@@ -37,6 +57,61 @@ using UnpackFn = void (*)(
     uint32_t rows,
     uint32_t cols);
 
+void write_full(int fd, const void* buf, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(buf);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t nw = ::write(fd, p + off, len - off);
+        if (nw > 0) {
+            off += static_cast<size_t>(nw);
+        } else if (nw < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+ssize_t read_full(int fd, void* buf, size_t len) {
+    auto* p = static_cast<uint8_t*>(buf);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t nr = ::read(fd, p + off, len - off);
+        if (nr > 0) {
+            off += static_cast<size_t>(nr);
+        } else if (nr == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            return -1;
+        }
+    }
+    return static_cast<ssize_t>(off);
+}
+
+// Compute exact 2D byte grid (rows * cols == blen) regardless of element bit-width or non-2D shapes.
+bool compute_byte_grid(const TensorDescriptor& td, size_t blen, uint32_t& rows_out, uint32_t& cols_out) {
+    if (blen == 0 || blen > UINT32_MAX) {
+        rows_out = 0;
+        cols_out = 0;
+        return false;
+    }
+    if (td.rows > 0 && td.rows <= UINT32_MAX && (blen % td.rows == 0) && (blen / td.rows) <= UINT32_MAX) {
+        rows_out = static_cast<uint32_t>(td.rows);
+        cols_out = static_cast<uint32_t>(blen / td.rows);
+        return true;
+    }
+    if (td.cols > 0 && td.cols <= UINT32_MAX && (blen % td.cols == 0) && (blen / td.cols) <= UINT32_MAX) {
+        cols_out = static_cast<uint32_t>(td.cols);
+        rows_out = static_cast<uint32_t>(blen / td.cols);
+        return true;
+    }
+    rows_out = 1;
+    cols_out = static_cast<uint32_t>(blen);
+    return true;
+}
+
 // Guarded allocation where exact end of buffer abuts a PROT_NONE guard page to catch SIMD tail overruns.
 struct GuardedBuffer {
     uint8_t* map_base = nullptr;
@@ -45,7 +120,7 @@ struct GuardedBuffer {
     size_t user_len = 0;
 
     explicit GuardedBuffer(size_t len) : user_len(len) {
-        size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        size_t page = os_page_size();
         size_t data_pages = ((len + page - 1) / page) * page;
         if (data_pages == 0) data_pages = page;
         map_len = data_pages + page;
@@ -58,9 +133,11 @@ struct GuardedBuffer {
         }
     }
 
+    bool valid() const { return map_base != nullptr && user_ptr != nullptr; }
+
     void make_readonly() {
         if (!map_base) return;
-        size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        size_t page = os_page_size();
         size_t data_pages = map_len - page;
         ::mprotect(map_base, data_pages, PROT_READ);
     }
@@ -109,17 +186,18 @@ std::map<CtxKey, std::vector<uint8_t>> compute_layer_col_modes(const std::vector
     }
     std::map<CtxKey, std::vector<uint8_t>> out;
     for (const auto& [k, grp] : groups) {
-        size_t cols = std::max<size_t>(1, static_cast<size_t>(std::get<3>(k)));
-        size_t blen = grp[0]->byte_length;
-        cols = std::min(cols, std::max<size_t>(1, blen));
-        size_t rows = blen / cols;
+        uint32_t r0 = 0, c0 = 0;
+        if (!compute_byte_grid(*grp[0], grp[0]->byte_length, r0, c0) || c0 == 0) continue;
+        size_t cols = c0;
         std::vector<uint32_t> cnts(cols * 256, 0);
         for (const auto* tdp : grp) {
             auto v = MmapArena::instance().acquire(tdp->shard_path, tdp->byte_offset, tdp->byte_length, true);
+            size_t rows = v.size() / cols;
             for (size_t r = 0; r < rows; ++r) {
                 const uint8_t* rp = v.data() + r * cols;
                 for (size_t c = 0; c < cols; ++c) cnts[c * 256 + rp[c]]++;
             }
+            v.evict_pages();
         }
         std::vector<uint8_t> cm(cols, 0);
         for (size_t c = 0; c < cols; ++c) {
@@ -152,119 +230,185 @@ KernelEvalResult evaluate_neon_dylib(
         return res;
     }
 
+    for (const auto& td : tensors) {
+        uint32_t r = 0, c = 0;
+        if (!compute_byte_grid(td, td.byte_length, r, c)) {
+            res.failed_tensor = td.name;
+            res.error_message = "Tensor '" + td.name + "' has unsupported byte_length (" +
+                                std::to_string(td.byte_length) + "; must be in [1, UINT32_MAX])";
+            return res;
+        }
+    }
+
     auto col_modes = use_shared_col_mode ? compute_layer_col_modes(tensors) : std::map<CtxKey, std::vector<uint8_t>>{};
 
-    // Step 1: Optional fork-isolated guarded parity check to catch SIGSEGV / buffer overruns safely
+    // Step 1: Optional fork-isolated guarded parity check across all tensors in batches of 32
+    // Pre-acquire MappedViews in the parent before fork() so the child never touches MmapArena mutexes.
     if (fork_isolate_parity) {
-        int pipefd[2];
-        if (::pipe(pipefd) == 0) {
+        constexpr size_t kBatchSize = 32;
+        for (size_t batch_base = 0; batch_base < tensors.size(); batch_base += kBatchSize) {
+            size_t batch_end = std::min(tensors.size(), batch_base + kBatchSize);
+            std::vector<MappedView> batch_views;
+            batch_views.reserve(batch_end - batch_base);
+            for (size_t i = batch_base; i < batch_end; ++i) {
+                const auto& td = tensors[i];
+                batch_views.push_back(
+                    MmapArena::instance().acquire(td.shard_path, td.byte_offset, td.byte_length, true));
+            }
+
+            int pipefd[2] = {-1, -1};
+            std::unique_lock<std::mutex> dl_lk(dl_and_fork_mutex());
+#if defined(__linux__)
+            int pipe_rc = ::pipe2(pipefd, O_CLOEXEC);
+#else
+            int pipe_rc = ::pipe(pipefd);
+            if (pipe_rc == 0) {
+                ::fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+                ::fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+            }
+#endif
+            if (pipe_rc != 0) {
+                res.error_message = "pipe() failed for fork-isolated parity verification";
+                return res;
+            }
             pid_t pid = ::fork();
+            if (pid < 0) {
+                ::close(pipefd[0]);
+                ::close(pipefd[1]);
+                res.error_message = "fork() failed for fork-isolated parity verification";
+                return res;
+            }
             if (pid == 0) {
                 ::signal(SIGSEGV, SIG_DFL);
                 ::signal(SIGBUS, SIG_DFL);
                 ::signal(SIGABRT, SIG_DFL);
                 ::signal(SIGILL, SIG_DFL);
+                ::signal(SIGFPE, SIG_DFL);
+                ::alarm(20);
                 ::close(pipefd[0]);
-                ChildFailureMsg msg{};
-                void* handle = ::dlopen(dylib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-                if (!handle) {
-                    std::snprintf(msg.err, sizeof(msg.err), "dlopen failed: %s", ::dlerror());
-                    (void)::write(pipefd[1], &msg, sizeof(msg));
-                    ::close(pipefd[1]);
-                    _exit(2);
-                }
-                auto pack_fn = reinterpret_cast<PackFn>(::dlsym(handle, "wxray_pack_expert"));
-                auto unpack_fn = reinterpret_cast<UnpackFn>(::dlsym(handle, "wxray_unpack_expert_neon"));
-                if (!pack_fn || !unpack_fn) {
-                    std::snprintf(msg.err, sizeof(msg.err),
-                                  "Missing symbol wxray_pack_expert or wxray_unpack_expert_neon");
-                    (void)::write(pipefd[1], &msg, sizeof(msg));
-                    ::close(pipefd[1]);
-                    _exit(2);
-                }
 
-                size_t check_n = std::min<size_t>(tensors.size(), 32);
-                for (size_t i = 0; i < check_n; ++i) {
-                    const auto& td = tensors[i];
-                    auto vw = MmapArena::instance().acquire(td.shard_path, td.byte_offset, td.byte_length, true);
-                    size_t blen = vw.size();
-                    uint32_t cols = static_cast<uint32_t>(std::max<uint64_t>(1, td.cols));
-                    uint32_t rows = static_cast<uint32_t>(blen / cols);
-
-                    const std::vector<uint8_t>* ctx_p = nullptr;
-                    auto it = col_modes.find({td.layer_idx, td.role, td.rows, td.cols});
-                    if (it != col_modes.end()) ctx_p = &it->second;
-
-                    GuardedBuffer pack_tmp(blen * 2 + 4096);
-                    size_t psz = pack_fn(
-                        vw.data(), blen, rows, cols,
-                        ctx_p ? ctx_p->data() : nullptr, ctx_p ? ctx_p->size() : 0,
-                        pack_tmp.user_ptr, pack_tmp.user_len);
-                    if (psz == 0 || psz > pack_tmp.user_len) {
-                        msg.failed_tensor_idx = static_cast<int32_t>(i);
-                        std::snprintf(msg.err, sizeof(msg.err), "Packer returned invalid byte size %zu", psz);
-                        (void)::write(pipefd[1], &msg, sizeof(msg));
+                try {
+                    ChildFailureMsg msg{};
+                    void* handle = ::dlopen(dylib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+                    if (!handle) {
+                        std::snprintf(msg.err, sizeof(msg.err), "dlopen failed: %s", ::dlerror());
+                        write_full(pipefd[1], &msg, sizeof(msg));
                         ::close(pipefd[1]);
-                        _exit(3);
+                        _exit(2);
+                    }
+                    auto pack_fn = reinterpret_cast<PackFn>(::dlsym(handle, "wxray_pack_expert"));
+                    auto unpack_fn = reinterpret_cast<UnpackFn>(::dlsym(handle, "wxray_unpack_expert_neon"));
+                    if (!pack_fn || !unpack_fn) {
+                        std::snprintf(msg.err, sizeof(msg.err),
+                                      "Missing symbol wxray_pack_expert or wxray_unpack_expert_neon");
+                        write_full(pipefd[1], &msg, sizeof(msg));
+                        ::close(pipefd[1]);
+                        _exit(2);
                     }
 
-                    // Copy packed payload into an exact-sized read-only guarded buffer
-                    GuardedBuffer exact_packed(psz);
-                    std::memcpy(exact_packed.user_ptr, pack_tmp.user_ptr, psz);
-                    exact_packed.make_readonly();
+                    for (size_t bi = 0; bi < batch_views.size(); ++bi) {
+                        size_t i = batch_base + bi;
+                        const auto& td = tensors[i];
+                        const auto& vw = batch_views[bi];
+                        size_t blen = vw.size();
+                        uint32_t rows = 1, cols = 1;
+                        compute_byte_grid(td, blen, rows, cols);
 
-                    GuardedBuffer out_guarded(blen);
-                    std::memset(out_guarded.user_ptr, 0xA5, blen);
-                    unpack_fn(
-                        exact_packed.user_ptr, psz,
-                        ctx_p ? ctx_p->data() : nullptr,
-                        out_guarded.user_ptr, rows, cols);
+                        const std::vector<uint8_t>* ctx_p = nullptr;
+                        auto it = col_modes.find({td.layer_idx, td.role, td.rows, td.cols});
+                        if (it != col_modes.end()) ctx_p = &it->second;
 
-                    if (std::memcmp(out_guarded.user_ptr, vw.data(), blen) != 0) {
-                        for (size_t k = 0; k < blen; ++k) {
-                            if (out_guarded.user_ptr[k] != vw.data()[k]) {
-                                msg.failed_tensor_idx = static_cast<int32_t>(i);
-                                msg.mismatch_idx = static_cast<int64_t>(k);
-                                msg.expected = vw.data()[k];
-                                msg.actual = out_guarded.user_ptr[k];
-                                std::vector<uint8_t> empty_ctx;
-                                msg.is_escape = is_non_top4_escape(vw.data(), blen, ctx_p ? *ctx_p : empty_ctx, k);
-                                break;
-                            }
+                        GuardedBuffer pack_tmp(blen * 2 + 4096);
+                        if (!pack_tmp.valid()) {
+                            msg.failed_tensor_idx = static_cast<int32_t>(i);
+                            std::snprintf(msg.err, sizeof(msg.err), "GuardedBuffer mmap failed for pack_tmp");
+                            write_full(pipefd[1], &msg, sizeof(msg));
+                            ::close(pipefd[1]);
+                            _exit(3);
                         }
-                        (void)::write(pipefd[1], &msg, sizeof(msg));
-                        ::close(pipefd[1]);
-                        _exit(4);
-                    }
-                }
-                ::close(pipefd[1]);
-                _exit(0);
-            } else if (pid > 0) {
-                ::close(pipefd[1]);
-                ChildFailureMsg msg{};
-                ssize_t nread = ::read(pipefd[0], &msg, sizeof(msg));
-                ::close(pipefd[0]);
-                int status = 0;
-                ::waitpid(pid, &status, 0);
+                        size_t psz = pack_fn(
+                            vw.data(), blen, rows, cols,
+                            ctx_p ? ctx_p->data() : nullptr, ctx_p ? ctx_p->size() : 0,
+                            pack_tmp.user_ptr, pack_tmp.user_len);
+                        if (psz == 0 || psz > pack_tmp.user_len) {
+                            msg.failed_tensor_idx = static_cast<int32_t>(i);
+                            std::snprintf(msg.err, sizeof(msg.err), "Packer returned invalid byte size %zu", psz);
+                            write_full(pipefd[1], &msg, sizeof(msg));
+                            ::close(pipefd[1]);
+                            _exit(3);
+                        }
 
-                if (WIFSIGNALED(status)) {
+                        // Copy packed payload into an exact-sized read-only guarded buffer
+                        GuardedBuffer exact_packed(psz);
+                        GuardedBuffer out_guarded(blen);
+                        if (!exact_packed.valid() || !out_guarded.valid()) {
+                            msg.failed_tensor_idx = static_cast<int32_t>(i);
+                            std::snprintf(msg.err, sizeof(msg.err), "GuardedBuffer mmap failed for unpack buffers");
+                            write_full(pipefd[1], &msg, sizeof(msg));
+                            ::close(pipefd[1]);
+                            _exit(3);
+                        }
+                        std::memcpy(exact_packed.user_ptr, pack_tmp.user_ptr, psz);
+                        exact_packed.make_readonly();
+
+                        std::memset(out_guarded.user_ptr, 0xA5, blen);
+                        unpack_fn(
+                            exact_packed.user_ptr, psz,
+                            ctx_p ? ctx_p->data() : nullptr,
+                            out_guarded.user_ptr, rows, cols);
+
+                        if (std::memcmp(out_guarded.user_ptr, vw.data(), blen) != 0) {
+                            for (size_t k = 0; k < blen; ++k) {
+                                if (out_guarded.user_ptr[k] != vw.data()[k]) {
+                                    msg.failed_tensor_idx = static_cast<int32_t>(i);
+                                    msg.mismatch_idx = static_cast<int64_t>(k);
+                                    msg.expected = vw.data()[k];
+                                    msg.actual = out_guarded.user_ptr[k];
+                                    std::vector<uint8_t> empty_ctx;
+                                    msg.is_escape = is_non_top4_escape(vw.data(), blen, ctx_p ? *ctx_p : empty_ctx, k);
+                                    break;
+                                }
+                            }
+                            write_full(pipefd[1], &msg, sizeof(msg));
+                            ::close(pipefd[1]);
+                            _exit(4);
+                        }
+                    }
+                    ::close(pipefd[1]);
+                    _exit(0);
+                } catch (...) {
+                    ::close(pipefd[1]);
+                    _exit(5);
+                }
+            } else {
+                ::close(pipefd[1]);
+                dl_lk.unlock();
+                ChildFailureMsg msg{};
+                ssize_t nread = read_full(pipefd[0], &msg, sizeof(msg));
+                ::close(pipefd[0]);
+                int status = -1;
+                while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                for (const auto& vw : batch_views) vw.evict_pages();
+
+                if (status != -1 && WIFSIGNALED(status)) {
                     res.crashed = true;
                     res.crash_signal = WTERMSIG(status);
                     res.error_message = "Candidate kernel crashed with signal " + std::to_string(res.crash_signal) +
-                                        " (likely out-of-bounds SIMD access hitting guard page)";
+                                        " (likely out-of-bounds SIMD access hitting guard page or timeout)";
                     return res;
                 }
-                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
                     if (nread > 0) {
                         if (msg.failed_tensor_idx >= 0 &&
                             static_cast<size_t>(msg.failed_tensor_idx) < tensors.size()) {
                             const auto& ftd = tensors[msg.failed_tensor_idx];
                             res.failed_tensor = ftd.name;
                             if (msg.mismatch_idx >= 0) {
-                                uint32_t cols = static_cast<uint32_t>(std::max<uint64_t>(1, ftd.cols));
+                                uint32_t f_rows = 1, f_cols = 1;
+                                compute_byte_grid(ftd, ftd.byte_length, f_rows, f_cols);
                                 res.mismatch_index = msg.mismatch_idx;
-                                res.mismatch_row = static_cast<uint32_t>(msg.mismatch_idx / cols);
-                                res.mismatch_col = static_cast<uint32_t>(msg.mismatch_idx % cols);
+                                res.mismatch_row = static_cast<uint32_t>(msg.mismatch_idx / f_cols);
+                                res.mismatch_col = static_cast<uint32_t>(msg.mismatch_idx % f_cols);
                                 res.mismatch_lane32 = static_cast<uint32_t>(msg.mismatch_idx % 32);
                                 res.expected_byte = msg.expected;
                                 res.actual_byte = msg.actual;
@@ -284,22 +428,27 @@ KernelEvalResult evaluate_neon_dylib(
     }
 
     // Step 2: Full tensor sweep (SHA-256 verification + packed byte accounting) & Stage 3/4 benchmarks
-    void* handle = ::dlopen(dylib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!handle) {
-        res.error_message = std::string("dlopen failed: ") + ::dlerror();
-        return res;
+    DlHandleGuard handle_guard{};
+    PackFn pack_fn = nullptr;
+    UnpackFn unpack_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> dl_lk(dl_and_fork_mutex());
+        handle_guard.h = ::dlopen(dylib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!handle_guard.h) {
+            res.error_message = std::string("dlopen failed: ") + ::dlerror();
+            return res;
+        }
+        pack_fn = reinterpret_cast<PackFn>(::dlsym(handle_guard.h, "wxray_pack_expert"));
+        unpack_fn = reinterpret_cast<UnpackFn>(::dlsym(handle_guard.h, "wxray_unpack_expert_neon"));
     }
-    auto pack_fn = reinterpret_cast<PackFn>(::dlsym(handle, "wxray_pack_expert"));
-    auto unpack_fn = reinterpret_cast<UnpackFn>(::dlsym(handle, "wxray_unpack_expert_neon"));
     if (!pack_fn || !unpack_fn) {
         res.error_message = "Missing symbol wxray_pack_expert or wxray_unpack_expert_neon";
-        ::dlclose(handle);
         return res;
     }
 
     Sha256Streamer raw_sha;
     Sha256Streamer dec_sha;
-    uint64_t total_elems = 0;
+    double total_elems = 0.0;
 
     struct BenchItem {
         std::vector<uint8_t> packed;
@@ -315,8 +464,8 @@ KernelEvalResult evaluate_neon_dylib(
         const auto& td = tensors[i];
         auto vw = MmapArena::instance().acquire(td.shard_path, td.byte_offset, td.byte_length, true);
         size_t blen = vw.size();
-        uint32_t cols = static_cast<uint32_t>(std::max<uint64_t>(1, td.cols));
-        uint32_t rows = static_cast<uint32_t>(blen / cols);
+        uint32_t rows = 1, cols = 1;
+        compute_byte_grid(td, blen, rows, cols);
 
         const std::vector<uint8_t>* ctx_p = nullptr;
         auto it = col_modes.find({td.layer_idx, td.role, td.rows, td.cols});
@@ -330,7 +479,6 @@ KernelEvalResult evaluate_neon_dylib(
         if (psz == 0 || psz > pbuf.size()) {
             res.failed_tensor = td.name;
             res.error_message = "Invalid packed size on tensor " + td.name;
-            ::dlclose(handle);
             return res;
         }
         pbuf.resize(psz);
@@ -357,13 +505,14 @@ KernelEvalResult evaluate_neon_dylib(
                 }
             }
             res.error_message = "Byte mismatch on full tensor sweep";
-            ::dlclose(handle);
             return res;
         }
 
         res.total_raw_bytes += blen;
         res.total_packed_bytes += psz;
-        total_elems += logical_element_count(blen, td.dtype);
+        total_elems += (td.physical_bpw > 0.0)
+                           ? (static_cast<double>(blen) * 8.0 / td.physical_bpw)
+                           : static_cast<double>(logical_element_count(blen, td.dtype));
 
         if (run_benchmark && bench_pool_raw_bytes < 32ULL * 1024 * 1024) {
             bench_pool_raw_bytes += blen;
@@ -373,7 +522,6 @@ KernelEvalResult evaluate_neon_dylib(
     }
 
     // Add amortized shared context bytes across layers
-    std::map<int32_t, bool> counted_layer;
     for (const auto& [k, cm] : col_modes) {
         res.total_packed_bytes += cm.size();
     }
@@ -381,7 +529,7 @@ KernelEvalResult evaluate_neon_dylib(
     res.raw_sha256 = raw_sha.finish_hex();
     res.unpacked_sha256 = dec_sha.finish_hex();
     res.sha256_verified = (res.raw_sha256 == res.unpacked_sha256);
-    res.effective_bpw = total_elems ? (static_cast<double>(res.total_packed_bytes) * 8.0) / total_elems : 8.0;
+    res.effective_bpw = (total_elems > 0.0) ? (static_cast<double>(res.total_packed_bytes) * 8.0) / total_elems : 8.0;
 
     if (run_benchmark && !bench_pool.empty()) {
         std::lock_guard<std::mutex> b_lock(hardware_benchmark_mutex());
@@ -432,9 +580,23 @@ KernelEvalResult evaluate_neon_dylib(
         res.cold_unpack_gbps = (c_sec > 0.0) ? (static_cast<double>(cold_raw_sum) / (c_sec * 1e9)) : res.warm_unpack_gbps;
     }
 
-    ::dlclose(handle);
     res.ok = res.sha256_verified;
     return res;
 }
+
+#ifndef __APPLE__
+KernelEvalResult evaluate_metal_kernel(
+    const std::string& /*packer_dylib_path*/,
+    const std::string& /*metal_source*/,
+    const std::string& /*kernel_fn_name*/,
+    const std::vector<TensorDescriptor>& /*tensors*/,
+    bool /*use_shared_col_mode*/,
+    bool /*run_benchmark*/) {
+    KernelEvalResult res{};
+    res.metal_gpu_available = false;
+    res.error_message = "Metal GPU kernel evaluation is only supported on macOS/Apple Silicon";
+    return res;
+}
+#endif
 
 }  // namespace wxray

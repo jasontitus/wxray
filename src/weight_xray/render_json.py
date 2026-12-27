@@ -139,7 +139,7 @@ def build_json_document(
                     "net_io_gbps": round(float(r["net_io_1t_gbps"]), 2),
                     "net_io_nt_gbps": round(float(r.get("net_io_nt_gbps", r["net_io_1t_gbps"])), 2),
                     "io_accelerating": bool(r["io_accelerating"]),
-                    "io_accelerating_nt": bool(float(r.get("net_io_nt_gbps", 0.0)) > 7.5 and float(r["ratio"]) > 1.01),
+                    "io_accelerating_nt": bool(r.get("io_accelerating_nt", False)),
                     "bit_exact_verified": bool(r["bit_exact_verified"]),
                 }
                 for r in p7

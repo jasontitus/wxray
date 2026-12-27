@@ -14,9 +14,63 @@ namespace wxray {
 namespace {
 
 std::string canonical_stem(const std::string& name) {
+    static constexpr const char* kKnownSuffixes[] = {
+        ".weight_scale_inv",
+        ".weight_scale",
+        ".scales",
+        ".scale",
+        ".qweight",
+        ".weight",
+        "_weight_scale_inv",
+        "_weight_scale",
+        "_scales",
+        "_scale",
+        "_qweight",
+        "_weight",
+    };
+    std::string cur = name;
+    bool stripped_any = false;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const char* suf : kKnownSuffixes) {
+            size_t slen = std::strlen(suf);
+            if (cur.size() > slen && cur.compare(cur.size() - slen, slen, suf) == 0) {
+                cur.resize(cur.size() - slen);
+                stripped_any = true;
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (stripped_any) return cur;
     auto pos = name.rfind('.');
     if (pos == std::string::npos) return name;
     return name.substr(0, pos);
+}
+
+inline uint8_t extract_scale_bin(const uint8_t* raw, size_t elem_idx, LogicalDType sdt) {
+    uint32_t sW = logical_bit_width(sdt);
+    if (sW == 8) {
+        return raw[elem_idx];
+    }
+    if (sW == 16) {
+        uint16_t u16 = 0;
+        std::memcpy(&u16, raw + elem_idx * 2, 2);
+        return (sdt == LogicalDType::FP16) ? static_cast<uint8_t>((u16 >> 10) & 0x1F)
+                                           : static_cast<uint8_t>((u16 >> 7) & 0xFF);
+    }
+    if (sW == 32) {
+        uint32_t u32 = 0;
+        std::memcpy(&u32, raw + elem_idx * 4, 4);
+        return static_cast<uint8_t>((u32 >> 23) & 0xFF);
+    }
+    if (sW == 64) {
+        uint64_t u64 = 0;
+        std::memcpy(&u64, raw + elem_idx * 8, 8);
+        return static_cast<uint8_t>(((u64 >> 52) & 0x7FFULL) >> 3);
+    }
+    return 0;
 }
 
 struct P5WorkerAccum {
@@ -66,37 +120,35 @@ double conditional_entropy_w_given_s(const uint64_t joint[256][16], uint64_t tot
     return h_cond;
 }
 
-double evaluate_scale_permutation_gain(const TensorDescriptor& scale_td) {
+double evaluate_scale_permutation_gain(const TensorDescriptor& scale_td, bool evict_pages) {
     uint32_t sW = logical_bit_width(scale_td.dtype);
+    if (sW != 8 && sW != 16 && sW != 32 && sW != 64) return 0.0;
     size_t elem_bytes = std::max<size_t>(1, sW / 8);
     size_t raw_cols = scale_td.cols > 0 ? static_cast<size_t>(scale_td.cols) : 1;
     size_t max_read = std::min<size_t>(scale_td.byte_length, 512 * raw_cols * elem_bytes);
     if (max_read == 0) return 0.0;
-    TensorSample view(scale_td, max_read);
+    TensorSample view(scale_td, max_read, raw_cols * elem_bytes);
     size_t rows = view.size() / (raw_cols * elem_bytes);
     rows = std::min<size_t>(rows, 512);
     size_t cols = std::min<size_t>(raw_cols, 1024);
-    if (rows < 4 || cols < 4) return 0.0;
+    if (rows < 4 || cols < 4) {
+        if (evict_pages) view.evict_pages();
+        return 0.0;
+    }
 
     std::vector<uint8_t> mat_buf;
     const uint8_t* mat = view.data();
     size_t row_stride = raw_cols;
-    if (sW == 16) {
+    if (sW != 8) {
         mat_buf.resize(rows * cols);
         const uint8_t* raw = view.data();
-        bool is_fp16 = (scale_td.dtype == LogicalDType::FP16);
         for (size_t r = 0; r < rows; ++r) {
             for (size_t c = 0; c < cols; ++c) {
-                size_t idx = (r * raw_cols + c) * 2;
-                uint16_t u16 = static_cast<uint16_t>(raw[idx]) | (static_cast<uint16_t>(raw[idx + 1]) << 8);
-                mat_buf[r * cols + c] = is_fp16 ? static_cast<uint8_t>((u16 >> 10) & 0x1F)
-                                                : static_cast<uint8_t>((u16 >> 7) & 0xFF);
+                mat_buf[r * cols + c] = extract_scale_bin(raw, r * raw_cols + c, scale_td.dtype);
             }
         }
         mat = mat_buf.data();
         row_stride = cols;
-    } else if (sW != 8) {
-        return 0.0;
     }
 
     auto row_delta_h0 = [&](const std::vector<size_t>& col_order) {
@@ -153,6 +205,7 @@ double evaluate_scale_permutation_gain(const TensorDescriptor& scale_td) {
         perm.push_back(best_next);
     }
     double perm_h = row_delta_h0(perm);
+    if (evict_pages) view.evict_pages();
     return std::max(0.0, base_h - perm_h);
 }
 
@@ -176,6 +229,9 @@ P5CouplingResult run_probe_p5(
     else if (w_dt == LogicalDType::UINT4_PACKED_U8) out.weight_dtype = "uint4";
     else if (w_dt == LogicalDType::INT4_PACKED_U8) out.weight_dtype = "int4";
     else if (w_dt == LogicalDType::FP8_E4M3) out.weight_dtype = "fp8_e4m3";
+    else if (w_dt == LogicalDType::FP8_E5M2) out.weight_dtype = "fp8_e5m2";
+    else if (w_dt == LogicalDType::E8M0) out.weight_dtype = "e8m0";
+    else if (w_dt == LogicalDType::INT8) out.weight_dtype = "int8";
     else out.weight_dtype = (W == 4) ? "fp4" : "uint8";
 
     std::unordered_map<std::string, const TensorDescriptor*> scale_by_stem;
@@ -183,16 +239,36 @@ P5CouplingResult run_probe_p5(
         scale_by_stem[canonical_stem(st.name)] = &st;
     }
 
-    std::vector<P5WorkerAccum> accs(weight_tensors.size());
+    // Size worker accumulators to O(num_threads) rather than O(weight_tensors.size())
+    // so 50,000-tensor MoE sweeps allocate ~10 MB instead of >50 GB.
+    size_t eff_threads = (num_threads == 0) ? default_hardware_threads() : num_threads;
+    size_t n_workers = std::max<size_t>(1, std::min<size_t>({eff_threads, weight_tensors.size(), size_t(128)}));
+    std::vector<P5WorkerAccum> workers(n_workers);
+    for (auto& w : workers) {
+        w.pair16_hist.assign(65536, 0);
+    }
 
-    parallel_for(weight_tensors.size(), num_threads, [&](size_t idx, size_t) {
+    size_t align_bytes = 2;
+    if (W == 2) {
+        size_t blk_elems = std::max<size_t>(4, (out.block_size / 4) * 4);
+        align_bytes = std::max<size_t>(2, blk_elems / 4);
+    } else if (W == 4) {
+        size_t blk_elems = std::max<size_t>(2, (out.block_size / 2) * 2);
+        align_bytes = std::max<size_t>(2, blk_elems / 2);
+    } else {
+        align_bytes = std::max<size_t>(2, static_cast<size_t>(out.block_size) * std::max<size_t>(1, W / 8));
+    }
+
+    parallel_for(weight_tensors.size(), n_workers, [&](size_t idx, size_t wid) {
         const auto& wtd = weight_tensors[idx];
-        auto& acc = accs[idx];
-        acc.pair16_hist.assign(65536, 0);
+        auto& acc = workers[wid];
 
-        TensorSample w_view(wtd, 2ULL * 1024 * 1024, out.block_size * W / 8);
+        // Cap per-tensor scan to 2 MB so large MoE weight sweeps stay sub-second
+        TensorSample w_view(wtd, 2ULL * 1024 * 1024, align_bytes);
         const uint8_t* w_ptr = w_view.data();
         size_t w_bytes = w_view.size();
+        size_t scan_bytes = std::min<size_t>(w_bytes, 2ULL * 1024 * 1024);
+        size_t run_b = std::max<size_t>(1, w_view.run_bytes());
 
         const TensorDescriptor* std_ptr = nullptr;
         auto it = scale_by_stem.find(canonical_stem(wtd.name));
@@ -200,52 +276,65 @@ P5CouplingResult run_probe_p5(
 
         MappedView s_view;
         const uint8_t* s_ptr = nullptr;
-        size_t s_bytes = 0;
+        size_t s_num_elems = 0;
+        LogicalDType s_dt = LogicalDType::UINT8;
         std::vector<uint8_t> s_col_medians;
         size_t s_cols = 1;
-        if (std_ptr && logical_bit_width(std_ptr->dtype) == 8) {
-            s_view = MmapArena::instance().acquire(std_ptr->shard_path, std_ptr->byte_offset, std_ptr->byte_length, true);
-            s_ptr = s_view.data();
-            s_bytes = s_view.size();
-            s_cols = std_ptr->cols > 0 ? static_cast<size_t>(std_ptr->cols) : 1;
-            size_t s_rows = std::min<size_t>(s_bytes / s_cols, 512);
-            if (s_rows > 0) {
-                s_col_medians.resize(s_cols, 127);
-                std::vector<uint8_t> col_vals(s_rows);
-                for (size_t c = 0; c < s_cols; ++c) {
-                    for (size_t r = 0; r < s_rows; ++r) {
-                        size_t source_row = stratified_index(r, s_rows, s_bytes / s_cols);
-                        col_vals[r] = s_ptr[source_row * s_cols + c];
+        if (std_ptr) {
+            s_dt = std_ptr->dtype;
+            uint32_t sW = logical_bit_width(s_dt);
+            if (sW == 8 || sW == 16 || sW == 32 || sW == 64) {
+                size_t s_elem_bytes = sW / 8;
+                s_view = MmapArena::instance().acquire(
+                    std_ptr->shard_path, std_ptr->byte_offset, std_ptr->byte_length, true);
+                s_ptr = s_view.data();
+                s_num_elems = s_view.size() / s_elem_bytes;
+                s_cols = std_ptr->cols > 0 ? static_cast<size_t>(std_ptr->cols) : 1;
+                size_t total_s_rows = s_num_elems / s_cols;
+                size_t s_rows = std::min<size_t>(total_s_rows, 512);
+                if (s_rows > 0) {
+                    s_col_medians.resize(s_cols, 127);
+                    std::vector<uint8_t> col_vals(s_rows);
+                    for (size_t c = 0; c < s_cols; ++c) {
+                        for (size_t r = 0; r < s_rows; ++r) {
+                            size_t source_row = stratified_index(r, s_rows, total_s_rows);
+                            col_vals[r] = extract_scale_bin(s_ptr, source_row * s_cols + c, s_dt);
+                        }
+                        std::nth_element(col_vals.begin(), col_vals.begin() + s_rows / 2, col_vals.end());
+                        s_col_medians[c] = col_vals[s_rows / 2];
                     }
-                    std::nth_element(col_vals.begin(), col_vals.begin() + s_rows / 2, col_vals.end());
-                    s_col_medians[c] = col_vals[s_rows / 2];
                 }
             }
         }
 
-        // Cap per-tensor scan to 2 MB so large MoE weight sweeps stay sub-second
-        size_t scan_bytes = std::min<size_t>(w_bytes, 2ULL * 1024 * 1024);
-
-        // 16-bit pair joint histogram (2-byte pairs)
-        size_t n_pairs = scan_bytes / 2;
-        const auto* u16_ptr = reinterpret_cast<const uint16_t*>(w_ptr);
-        for (size_t i = 0; i < n_pairs; ++i) {
-            acc.pair16_hist[u16_ptr[i]]++;
+        // 16-bit pair joint histogram (2-byte pairs within contiguous sample slabs; alignment-safe load)
+        for (size_t slab_off = 0; slab_off < scan_bytes; slab_off += run_b) {
+            size_t slab_len = std::min(run_b, scan_bytes - slab_off);
+            size_t slab_pairs = slab_len / 2;
+            const uint8_t* sp = w_ptr + slab_off;
+            for (size_t i = 0; i < slab_pairs; ++i) {
+                uint16_t pair_v = static_cast<uint16_t>(sp[2 * i]) |
+                                  (static_cast<uint16_t>(sp[2 * i + 1]) << 8);
+                acc.pair16_hist[pair_v]++;
+            }
+            acc.pair16_count += slab_pairs;
         }
-        acc.pair16_count = n_pairs;
 
         if (W == 2) {
             size_t blk_elems = std::max<size_t>(4, (out.block_size / 4) * 4);
             size_t blk_bytes = blk_elems / 4;
             size_t n_blocks = (blk_bytes > 0) ? (scan_bytes / blk_bytes) : 0;
-            acc.total_blocks = n_blocks;
-            acc.total_elems = n_blocks * blk_elems;
+            acc.total_blocks += n_blocks;
+            acc.total_elems += n_blocks * blk_elems;
             uint8_t prev_c = 0;
             bool has_prev = false;
             for (size_t b = 0; b < n_blocks; ++b) {
-                const uint8_t* bp = w_ptr + b * blk_bytes;
+                size_t byte_off = b * blk_bytes;
+                if (byte_off % run_b == 0) has_prev = false;
+                const uint8_t* bp = w_ptr + byte_off;
                 uint16_t active_mask = 0;
                 for (size_t j = 0; j < blk_bytes; ++j) {
+                    if (j > 0 && (byte_off + j) % run_b == 0) has_prev = false;
                     uint8_t bv = bp[j];
                     uint8_t cs[4] = {
                         static_cast<uint8_t>(bv & 3U),
@@ -269,29 +358,50 @@ P5CouplingResult run_probe_p5(
                 acc.block_active_hist[std::min<uint32_t>(act, 16)]++;
             }
         } else if (W == 4) {
-            size_t blk_elems = out.block_size;
+            size_t blk_elems = std::max<size_t>(2, (static_cast<size_t>(out.block_size) / 2) * 2);
             size_t blk_bytes = blk_elems / 2;
             size_t n_blocks = (blk_bytes > 0) ? (scan_bytes / blk_bytes) : 0;
-            acc.total_blocks = n_blocks;
-            acc.total_elems = n_blocks * blk_elems;
+            acc.total_blocks += n_blocks;
+            acc.total_elems += n_blocks * blk_elems;
+
+            auto is_top_bin = [&](uint8_t nib) -> bool {
+                if (w_dt == LogicalDType::UINT4_PACKED_U8) {
+                    return std::abs(static_cast<int>(nib) - 8) >= 4;
+                }
+                if (w_dt == LogicalDType::INT4_PACKED_U8) {
+                    // Signed 4-bit two's complement [-8, 7]: center 8 bins are [-4, 3]; outliers are [-8, -5] U [4, 7]
+                    return ((nib >> 3) ^ ((nib >> 2) & 1U)) != 0;
+                }
+                // E2M1: bit 2 (0x4) == 1 iff |w| >= 2.0
+                return (nib & 0x04) != 0;
+            };
+
+            auto is_zero = [&](uint8_t nib) -> bool {
+                if (w_dt == LogicalDType::UINT4_PACKED_U8) return nib == 8;
+                if (w_dt == LogicalDType::INT4_PACKED_U8) return nib == 0;
+                return (nib & 0x07) == 0;  // +0.0 or -0.0 in FP4 E2M1
+            };
 
             uint8_t prev_nib = 0;
             bool has_prev = false;
 
             for (size_t b = 0; b < n_blocks; ++b) {
-                const uint8_t* bp = w_ptr + b * blk_bytes;
+                size_t byte_off = b * blk_bytes;
+                if (byte_off % run_b == 0) has_prev = false;
+                const uint8_t* bp = w_ptr + byte_off;
                 uint16_t active_mask = 0;
                 uint32_t top_count = 0;
 
-                size_t scale_idx = w_view.source_offset(b * blk_bytes) / blk_bytes;
-                bool has_scale = (s_ptr != nullptr && scale_idx < s_bytes);
-                uint8_t sc = has_scale ? s_ptr[scale_idx] : 0;
+                size_t scale_idx = w_view.source_offset(byte_off) / blk_bytes;
+                bool has_scale = (s_ptr != nullptr && scale_idx < s_num_elems);
+                uint8_t sc = has_scale ? extract_scale_bin(s_ptr, scale_idx, s_dt) : 0;
                 uint8_t rel_sc = (has_scale && !s_col_medians.empty())
                                      ? static_cast<uint8_t>(sc - s_col_medians[scale_idx % s_cols])
                                      : 0;
 
                 bool vec16_all_z0 = true, vec16_all_z1 = true;
                 for (size_t j = 0; j < blk_bytes; ++j) {
+                    if (j > 0 && (byte_off + j) % run_b == 0) has_prev = false;
                     uint8_t byte_v = bp[j];
                     uint8_t n0 = byte_v & 0x0F;
                     uint8_t n1 = (byte_v >> 4) & 0x0F;
@@ -300,20 +410,9 @@ P5CouplingResult run_probe_p5(
                     acc.nib_hist[n1]++;
                     active_mask |= static_cast<uint16_t>((1U << n0) | (1U << n1));
 
-                    auto is_top_bin = [&](uint8_t nib) -> bool {
-                        if (w_dt == LogicalDType::UINT4_PACKED_U8) {
-                            return std::abs(static_cast<int>(nib) - 8) >= 4;
-                        }
-                        // E2M1: bit 2 (0x4) == 1 iff |w| >= 2.0
-                        return (nib & 0x04) != 0;
-                    };
                     if (is_top_bin(n0)) top_count++;
                     if (is_top_bin(n1)) top_count++;
 
-                    auto is_zero = [&](uint8_t nib) -> bool {
-                        if (w_dt == LogicalDType::UINT4_PACKED_U8) return nib == 8;
-                        return (nib & 0x07) == 0;  // +0.0 or -0.0
-                    };
                     bool z0 = is_zero(n0);
                     bool z1 = is_zero(n1);
                     if (z0) acc.zero_elems++;
@@ -353,7 +452,7 @@ P5CouplingResult run_probe_p5(
                         uint8_t ns[4] = {uint8_t(b0 & 0xF), uint8_t(b0 >> 4), uint8_t(b1 & 0xF), uint8_t(b1 >> 4)};
                         int zc = 0;
                         for (uint8_t nib : ns) {
-                            if ((w_dt == LogicalDType::UINT4_PACKED_U8) ? (nib == 8) : ((nib & 0x7) == 0)) zc++;
+                            if (is_zero(nib)) zc++;
                         }
                         acc.groups_4++;
                         if (zc >= 2) acc.sparse_2_4++;
@@ -363,8 +462,8 @@ P5CouplingResult run_probe_p5(
                         for (size_t k = 0; k < 4; ++k) {
                             uint8_t bv = bp[g + k];
                             uint8_t lo = bv & 0xF, hi = bv >> 4;
-                            if ((w_dt == LogicalDType::UINT4_PACKED_U8) ? (lo == 8) : ((lo & 0x7) == 0)) zc++;
-                            if ((w_dt == LogicalDType::UINT4_PACKED_U8) ? (hi == 8) : ((hi & 0x7) == 0)) zc++;
+                            if (is_zero(lo)) zc++;
+                            if (is_zero(hi)) zc++;
                         }
                         acc.groups_8++;
                         if (zc >= 4) acc.sparse_4_8++;
@@ -392,27 +491,31 @@ P5CouplingResult run_probe_p5(
             }
         } else {
             // 8-bit weights / stream analysis
-            acc.total_elems = scan_bytes;
+            acc.total_elems += scan_bytes;
             for (size_t i = 0; i < scan_bytes; ++i) {
                 uint8_t v = w_ptr[i];
                 acc.byte_hist[v]++;
                 if (v == 0) acc.zero_elems++;
-                if (i > 0) {
+                if (i % run_b != 0) {
                     acc.markov_joint[w_ptr[i - 1]][v]++;
                     acc.markov_transitions++;
                 }
             }
-            for (size_t off = 0; off + 32 <= scan_bytes; off += 32) {
-                bool z0 = true, z1 = true;
-                for (size_t k = 0; k < 16; ++k) {
-                    if (w_ptr[off + k] != 0) z0 = false;
-                    if (w_ptr[off + 16 + k] != 0) z1 = false;
+            for (size_t slab_off = 0; slab_off < scan_bytes; slab_off += run_b) {
+                size_t slab_len = std::min(run_b, scan_bytes - slab_off);
+                for (size_t off = 0; off + 32 <= slab_len; off += 32) {
+                    const uint8_t* sp = w_ptr + slab_off + off;
+                    bool z0 = true, z1 = true;
+                    for (size_t k = 0; k < 16; ++k) {
+                        if (sp[k] != 0) z0 = false;
+                        if (sp[16 + k] != 0) z1 = false;
+                    }
+                    acc.vec16_total += 2;
+                    if (z0) acc.vec16_zero++;
+                    if (z1) acc.vec16_zero++;
+                    acc.vec32_total += 1;
+                    if (z0 && z1) acc.vec32_zero++;
                 }
-                acc.vec16_total += 2;
-                if (z0) acc.vec16_zero++;
-                if (z1) acc.vec16_zero++;
-                acc.vec32_total += 1;
-                if (z0 && z1) acc.vec32_zero++;
             }
         }
 
@@ -425,7 +528,7 @@ P5CouplingResult run_probe_p5(
     // Reduce worker accumulators
     P5WorkerAccum tot{};
     tot.pair16_hist.assign(65536, 0);
-    for (const auto& a : accs) {
+    for (const auto& a : workers) {
         tot.total_elems += a.total_elems;
         tot.total_blocks += a.total_blocks;
         tot.blocks_max_bin_le_3 += a.blocks_max_bin_le_3;
@@ -585,7 +688,7 @@ P5CouplingResult run_probe_p5(
         size_t n_eval = std::min<size_t>(scale_tensors.size(), 8);
         double sum_gain = 0.0;
         for (size_t i = 0; i < n_eval; ++i) {
-            sum_gain += evaluate_scale_permutation_gain(scale_tensors[i]);
+            sum_gain += evaluate_scale_permutation_gain(scale_tensors[i], evict_pages);
         }
         out.permuted_col_delta_savings_bpw = sum_gain / static_cast<double>(n_eval);
     }

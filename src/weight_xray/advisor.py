@@ -66,7 +66,21 @@ def _detect_looped_layers(config: dict[str, Any], max_layer: int) -> set[int]:
 
 def _is_router_or_sensitive_small(pattern: str, tensors: list[TensorMeta], total_ckpt_bytes: int) -> bool:
     p_low = pattern.lower()
-    if any(k in p_low for k in ("norm", "layernorm", "rmsnorm", "router", "mlp.gate.", "l2_clip", "sconv", "conv1d", "queries")):
+    if any(
+        k in p_low
+        for k in (
+            "norm",
+            "layernorm",
+            "rmsnorm",
+            "router",
+            "mlp.gate.",
+            "ffn_gate_inp",
+            "l2_clip",
+            "sconv",
+            "conv1d",
+            "queries",
+        )
+    ):
         return True
     if not tensors:
         return True
@@ -91,11 +105,18 @@ def _compute_sensitivity_multiplier(
     mult = 1.0
     if "linear_attn" in p:
         mult = 3.2
-    elif any(k in p for k in ("o_proj", "wo_", "out_proj", "v_proj", "wv_")):
+    elif any(k in p for k in ("o_proj", "wo_", "out_proj", "v_proj", "wv_", "{q,k,v,o}_proj", "attn_output", "attn_v")):
         mult = 3.0
-    elif any(k in p for k in ("q_proj", "k_proj", "wq_", "wk_", "qkv", "self_attn", ".attn.")):
+    elif any(
+        k in p
+        for k in ("q_proj", "k_proj", "wq_", "wk_", "{q,k,v}_proj", "qkv", "self_attn", ".attn.", "attn_q", "attn_k")
+    ):
         mult = 2.4
-    elif any(k in p for k in ("embed", "lm_head", "unembed")):
+    elif (
+        any(k in p for k in ("embed", "token_embd", "lm_head", "unembed"))
+        or p == "output.weight"
+        or p.endswith(".output.weight")
+    ):
         mult = 2.2
     elif "visual" in p or "vision" in p:
         mult = 2.0
@@ -217,6 +238,7 @@ def _build_unit_options(
     p8 = probes.get("p8_quant_advisor") or {}
     if (
         is_metadata
+        or grp.role == "quant_weight"
         or not p8.get("is_floating_point")
         or p8.get("non_finite_count", 0)
         or not p8.get("rtn_sqnr_db")
@@ -228,6 +250,7 @@ def _build_unit_options(
     # Empirical SQNRs from C++ P8 probe
     s4_gsq = float(p8.get("sqnr4_gsq_db", 21.0))
     s4_rtn = float(p8.get("sqnr4_rtn_db", 19.0))
+    s4_rot = float(p8.get("sqnr4_rotated_db", s4_gsq))
     s3_gsq = float(p8.get("sqnr3_gsq_db", 14.6))
     s3_stq = float(p8.get("sqnr3_stq_db", 14.8))
     s2_gsq = float(p8.get("sqnr2_gsq_db", 9.2))
@@ -237,11 +260,11 @@ def _build_unit_options(
     wht_gain_3b = s3_stq - s3_gsq
     svd_top32 = float(p8.get("svd_top32_energy_pct", 0.0))
 
-    # Exact Rank-32 BF16 low-rank adapter overhead in bits per parameter: 32 * (R + C) * 16 / (R * C)
-    t0 = grp.tensors[0]
-    r_dim = max(1, int(t0.rows))
-    c_dim = max(1, int(t0.cols))
-    svd32_overhead_bpw = (32.0 * (r_dim + c_dim) * 16.0) / float(r_dim * c_dim)
+    # Exact Rank-32 BF16 low-rank adapter overhead across all tensors in the group: 32 * (R + C) * 16 bits
+    min_matrix_dim = min((min(max(1, int(t.rows)), max(1, int(t.cols))) for t in grp.tensors), default=0)
+    svd32_overhead_bpw = (
+        sum(32.0 * (max(1, int(t.rows)) + max(1, int(t.cols))) * 16.0 for t in grp.tensors) / float(num_params)
+    )
 
     def add_cand(oid: str, lbl: str, fam: str, bpw: float, sqnr_db: float) -> None:
         if not math.isfinite(sqnr_db) or not math.isfinite(bpw):
@@ -275,35 +298,43 @@ def _build_unit_options(
         index_bpw = p8["rtn_fse_index_bpw"][key]
         if allow_entropy_coding and index_bpw < bits:
             add_cand(
-                f"fse{bits}", f"{bits}-bit RTN group-64 + FSE (variable-length)", "RTN_FSE",
-                index_bpw + scale_bpw, sqnr,
+                f"fse{bits}",
+                f"{bits}-bit RTN group-64 + FSE (variable-length)",
+                "RTN_FSE",
+                index_bpw + scale_bpw,
+                sqnr,
             )
 
-    # Compare the 4-bit candidates on the same rows instead of transferring a 2-bit gain.
-    q4 = [
+    # Compare the 4-bit candidates on the same rows; only pick Hadamard STQ_4B when it beats scalar GSQ by >= 0.25 dB.
+    q4: list[tuple[float, str, str]] = [
         (s4_gsq, "4-bit Non-Uniform Scalar (GSQ-4b)", "Q4_GSQ"),
         (s4_rtn, "4-bit RTN group-64", "Q4_RTN"),
-        (p8["sqnr4_rotated_db"], "4-bit Hadamard + GSQ", "STQ_4B"),
     ]
-    sqnr, label, family = max(q4)
+    if s4_rot >= max(s4_gsq, s4_rtn) + 0.25:
+        q4.append((s4_rot, "4-bit Hadamard + GSQ", "STQ_4B"))
+    sqnr, label, family = max(q4, key=lambda item: item[0])
     add_cand("q4", label, family, 4 + scale_bpw, sqnr)
+
     channel_bpw = 16 * sum(t.cols for t in grp.tensors) / num_params
     for key, sqnr in p8["channel_scaled_sqnr_db"].items():
         bits = int(key)
         if sqnr > p8["rtn_sqnr_db"][key]:
             add_cand(
-                f"scaled{bits}", f"{bits}-bit RTN with weight-based channel scaling", f"SCALED_RTN_{bits}B",
-                bits + scale_bpw + channel_bpw, sqnr,
+                f"scaled{bits}",
+                f"{bits}-bit RTN with weight-based channel scaling",
+                f"SCALED_RTN_{bits}B",
+                bits + scale_bpw + channel_bpw,
+                sqnr,
             )
 
     # 3-bit tier: GSQ-3b (fast scalar, no WHT) vs STQ-3b (Hadamard + Trellis)
     if wht_gain_3b >= 0.30 or float(p8.get("kurtosis_raw_max", 3.0)) >= 4.5:
-        add_cand("q3", "3-bit Hadamard+Trellis (estimated)", "STQ_3B", 3.20, s3_stq + 0.45)
+        add_cand("q3", "3-bit Hadamard+Trellis (estimated)", "STQ_3B", max(3.20, 3.0 + scale_bpw * 0.8), s3_stq + 0.45)
     else:
         add_cand("q3", "3-bit Non-Uniform Scalar (GSQ-3b, no WHT cost)", "GSQ_3B", 3 + scale_bpw, s3_gsq)
 
-    # ~2.3-2.5 bpw tier: SVDQuant rank-32 + 2b GSQ (when low-rank) vs GSQ-2b scalar
-    if svd_top32 >= 32.0 and s2_svd > s2_gsq + 0.55:
+    # ~2.3-2.5 bpw tier: SVDQuant rank-32 + 2b GSQ (when low-rank and rank-32 < min_dim) vs GSQ-2b scalar
+    if min_matrix_dim > 32 and svd_top32 >= 32.0 and s2_svd > s2_gsq + 0.55:
         add_cand(
             "svd2",
             f"SVDQuant (rank-32 BF16 + 2b GSQ, +{svd32_overhead_bpw:.2f}b)",
@@ -313,9 +344,21 @@ def _build_unit_options(
         )
     add_cand("gsq2", "2-bit Non-Uniform Scalar (GSQ-2b)", "GSQ_2B", 2 + scale_bpw, s2_gsq)
 
-    # Sub-2.2 bpw Hadamard + Trellis tiers (STQ 2.0 & STQ 1.75)
-    add_cand("stq2", "2.0-bpw Hadamard+Trellis (STQ-2.0, estimated)", "STQ_2B", 2.10, s2_stq + 0.55)
-    add_cand("stq175", "1.75-bpw Hadamard+Trellis (STQ-1.75, estimated)", "STQ_1_75B", 1.85, max(1.0, s2_stq - 0.85))
+    # Sub-2.2 bpw Hadamard + Trellis tiers (STQ 2.0 & STQ 1.75) without artificial positive SQNR floor
+    add_cand(
+        "stq2",
+        "2.0-bpw Hadamard+Trellis (STQ-2.0, estimated)",
+        "STQ_2B",
+        max(2.10, 2.0 + scale_bpw * 0.4),
+        s2_stq + 0.55,
+    )
+    add_cand(
+        "stq175",
+        "1.75-bpw Hadamard+Trellis (STQ-1.75, estimated)",
+        "STQ_1_75B",
+        max(1.85, 1.75 + scale_bpw * 0.4),
+        s2_stq - 0.85,
+    )
 
     return options, sens_mult
 
@@ -412,6 +455,8 @@ def solve_rco_budget(units: list[AllocationUnit], weight_budget_bytes: int) -> d
 
     denom_weight_params = sum(u.weight_params for u in units) or max(1, sum(u.num_params for u in units))
     unweighted_nmse = 0.0
+    quant_nmse_num = 0.0
+    quant_params_den = 0
     total_weighted_cost = 0.0
     all_lossless = True
     allocations: list[dict[str, Any]] = []
@@ -420,6 +465,9 @@ def solve_rco_budget(units: list[AllocationUnit], weight_budget_bytes: int) -> d
         chosen = hulls[u_idx][indices[u_idx]]
         if not chosen.is_lossless:
             all_lossless = False
+            if u.weight_params > 0:
+                quant_nmse_num += u.weight_params * chosen.nmse
+                quant_params_den += u.weight_params
         if u.weight_params > 0:
             unweighted_nmse += (u.weight_params / denom_weight_params) * chosen.nmse
         total_weighted_cost += chosen.weighted_cost
@@ -441,6 +489,10 @@ def solve_rco_budget(units: list[AllocationUnit], weight_budget_bytes: int) -> d
         )
 
     eff_sqnr_db = 99.0 if (all_lossless or unweighted_nmse <= 1e-15) else round(-10.0 * math.log10(unweighted_nmse), 2)
+    quant_subset_nmse = (quant_nmse_num / quant_params_den) if quant_params_den > 0 else 0.0
+    quant_subset_sqnr_db = (
+        99.0 if (all_lossless or quant_subset_nmse <= 1e-15) else round(-10.0 * math.log10(quant_subset_nmse), 2)
+    )
     avg_bpw = round((cur_bytes * 8.0) / denom_weight_params, 3)
 
     return {
@@ -454,6 +506,7 @@ def solve_rco_budget(units: list[AllocationUnit], weight_budget_bytes: int) -> d
         "average_effective_bpw": avg_bpw,
         "all_lossless": all_lossless,
         "expected_model_sqnr_db": eff_sqnr_db,
+        "quantized_subset_sqnr_db": quant_subset_sqnr_db,
         "weighted_rco_distortion": total_weighted_cost,
         "allocations": allocations,
     }
@@ -473,6 +526,10 @@ def run_checkpoint_advisor(
         raise ValueError(f"target_ram_gb must be finite and > 0, got {target_ram_gb!r}")
     if not math.isfinite(kv_reserve_gb) or kv_reserve_gb < 0.0:
         raise ValueError(f"kv_reserve_gb must be finite and >= 0, got {kv_reserve_gb!r}")
+    if target_ram_gb is not None and kv_reserve_gb >= target_ram_gb:
+        raise ValueError(
+            f"kv_reserve_gb ({kv_reserve_gb!r}) must be strictly less than target_ram_gb ({target_ram_gb!r})"
+        )
 
     raw_total_bytes = catalog.total_bytes
     weight_param_tensors = [t for t in catalog.tensors if not _is_metadata_tensor(t)]
@@ -550,7 +607,7 @@ def run_checkpoint_advisor(
         wb = dev_b - kv_bytes
         if wb <= 0:
             continue
-        if wb >= lossless_bytes or dev_b >= raw_total_bytes * 1.05:
+        if wb >= lossless_bytes:
             continue
         if wb < min_bytes * 0.88:
             continue
@@ -600,7 +657,7 @@ def run_checkpoint_advisor(
                 "lossless_after_bytes": u.options[0].after_bytes,
                 "lossless_mechanism": u.options[0].label,
                 "coverage": u.probes["coverage"],
-                "sub8_lossless_only": u.footprint["physical_bpw"] < 8,
+                "sub8_lossless_only": u.footprint["physical_bpw"] < 8 or u.role == "quant_weight",
                 "p8": p8 if p8.get("is_floating_point") else None,
             }
         )
@@ -678,8 +735,16 @@ def render_advisor_xray(report: dict[str, Any], max_units: int = 16) -> str:
     shown = 0
     for prof, al in zip(profiles, allocs, strict=True):
         if shown >= max_units:
-            rem = len(profiles) - shown
-            lines.append(f"... [{rem} smaller groups pinned to lossless/passthrough omitted]")
+            rem_allocs = allocs[shown:]
+            rem = len(rem_allocs)
+            if all(a["is_lossless"] for a in rem_allocs):
+                lines.append(f"... [{rem} smaller groups pinned to lossless/passthrough omitted]")
+            else:
+                n_ll = sum(1 for a in rem_allocs if a["is_lossless"])
+                n_q = rem - n_ll
+                lines.append(
+                    f"... [{rem} smaller groups ({n_q} quantized, {n_ll} lossless) omitted; pass --max-units {len(profiles)} to view all]"
+                )
             break
         uname = prof["unit_name"]
         p8 = prof["p8"]

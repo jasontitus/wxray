@@ -27,6 +27,7 @@ struct CodecBenchmarkPoint {
     double net_io_1t_gbps = 0.0;
     double net_io_nt_gbps = 0.0;
     bool io_accelerating = false;
+    bool io_accelerating_nt = false;
     bool bit_exact_verified = false;
     bool is_pareto = false;
 };

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from weight_xray.catalog import dtype_physical_bits
+
 
 def synthesize_group_diagnosis(
     group_total_bytes: int,
@@ -21,7 +23,7 @@ def synthesize_group_diagnosis(
     p6 = probes.get("p6_consensus") or {}
     p7 = probes.get("p7_codec_all") or probes.get("p7_codec_pareto") or []
 
-    bit_w = int(p1.get("physical_bit_width") or p3.get("physical_bit_width") or 8)
+    bit_w = int(p1.get("physical_bit_width") or p3.get("physical_bit_width") or round(dtype_physical_bits(logical_dtype)))
     raw_h0 = float(p3.get("estimated_h0_bpw", p3.get("global_h0_bpw", bit_w)))
     p4_raw_h0 = float(p4.get("raw_h0_bpw", raw_h0))
     sub_col_h0 = float(p4.get("sub_col_mode_h0_bpw", p4_raw_h0))
@@ -55,11 +57,11 @@ def synthesize_group_diagnosis(
             f"({p4_raw_h0:.2f} -> {best_post_col_h0:.2f} bpw)."
         )
 
-    # 2. Best fixed-stride LUT + escape sidecar bullet
+    # 2. Best fixed-stride LUT + escape sidecar bullet (for <= 8-bit streams where (u16, u8) OOB LUT applies directly)
     oob_curves = p3.get("oob_curves") or []
     best_oob_2b = next((c for c in oob_curves if c.get("k_entries") == 4), None)
     best_simd_bpw = float(bit_w)
-    if bit_w <= 16 and best_oob_2b and float(best_oob_2b.get("effective_bpw", bit_w)) < bit_w * 0.75:
+    if bit_w <= 8 and best_oob_2b and float(best_oob_2b.get("effective_bpw", bit_w)) < bit_w * 0.75:
         bpw = float(best_oob_2b["effective_bpw"])
         best_simd_bpw = min(best_simd_bpw, bpw)
         saved_gb = (group_total_bytes * (1.0 - bpw / bit_w)) / 1e9
@@ -128,8 +130,8 @@ def synthesize_group_diagnosis(
     if low:
         complete = probes.get("coverage", {}).get("statistics_bytes") == group_total_bytes
         scope = "All values" if complete else "Sampled values"
-        remaining_bits = (32 if logical_dtype == "fp32" else 16) - 8 * len(low)
-        method = "BF16" if low == [0, 0] else f"{remaining_bits}-bit storage plus the constant"
+        remaining_bits = max(8, bit_w - 8 * len(low))
+        method = "BF16" if (logical_dtype == "fp32" and low == [0, 0]) else f"{remaining_bits}-bit storage plus the constant"
         note = "" if complete else " Verify the entire group before narrowing."
         bullets.append(f"{scope} have constant low bytes {low} and can use {method} losslessly.{note}")
     rates = p1.get("exponent_lut_bpw", [])

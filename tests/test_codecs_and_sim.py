@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,18 @@ from weight_xray.runner import analyze_equivalence_group
 from weight_xray.sim_dsl import execute_sim_pipeline
 
 ALL_FILTERS = ["raw", "field_split", "byte_shuffle", "bitshuffle", "col_xor", "col_delta"]
-ALL_CODECS = ["lz4", "lz4_hc", "lzbitmap", "lzfse", "huf0", "fse", "turbopfor", "zstd1", "zstd3", "zstd19"]
+ALL_CODECS = [
+    "lz4",
+    "lz4_hc",
+    pytest.param("lzbitmap", marks=pytest.mark.skipif(sys.platform != "darwin", reason="Apple libcompression only")),
+    pytest.param("lzfse", marks=pytest.mark.skipif(sys.platform != "darwin", reason="Apple libcompression only")),
+    "huf0",
+    "fse",
+    "turbopfor",
+    "zstd1",
+    "zstd3",
+    "zstd19",
+]
 
 
 @pytest.mark.parametrize("filter_name", ALL_FILTERS)

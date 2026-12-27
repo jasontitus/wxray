@@ -90,9 +90,9 @@ Auditing **`beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw`** (`400.07 GB` a
 ## Installation
 
 ### Prerequisites
-* **Python:** `>= 3.11`
+* **Python:** `>= 3.11` (runtime dependency: `typer>=0.12` only)
 * **C++20 Compiler & CMake:** Clang or GCC (`CMake >= 3.24`), `scikit-build-core`, `nanobind`
-* **Native Codec Libraries:** `zstd` (`libzstd`) and `lz4` (`liblz4`)
+* **Native Codec Libraries:** `zstd` (`libzstd`, headers + shared/static library) and `lz4` (`liblz4`)
 * **macOS Apple Silicon Extras (automatically enabled on `arm64-apple-darwin`):**
   * Apple `libcompression` (`COMPRESSION_LZBITMAP`, `COMPRESSION_LZFSE`)
   * `Metal.framework` & Xcode Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`) for Stage-1 AIR static analysis and Stage-3/4 GPU compute verification
@@ -105,13 +105,21 @@ uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python -e ".[dev,proposals]"
 ```
 
+On Ubuntu / Debian Linux:
+
+```bash
+sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libzstd-dev liblz4-dev
+uv venv .venv --python 3.12
+uv pip install --python .venv/bin/python -e ".[dev,proposals]"
+```
+
 ### Tests and continuous integration
 
-[GitHub Actions](https://github.com/jasontitus/wxray/actions/workflows/ci.yml) builds the native extension on Apple Silicon with Python 3.12, runs Ruff and executes the full test suite. The [workflow](.github/workflows/ci.yml) runs on pushes to `main`, pull requests and manual dispatches. After installing the development dependencies above, run the same checks locally.
+[GitHub Actions](https://github.com/jasontitus/wxray/actions/workflows/ci.yml) builds the native extension across macOS Apple Silicon (`arm64`), Ubuntu Linux (`x86_64`), and Ubuntu Linux (`arm64`) with Python 3.12, verifies minimal runtime installation (`pip install .`), runs Ruff (`src`, `tests`, `docs`), and executes the full test suite. The [workflow](.github/workflows/ci.yml) runs on pushes to `main`, pull requests, and manual dispatches. After installing the development dependencies above, run the same checks locally:
 
 ```bash
 source .venv/bin/activate
-python -m ruff check src tests
+python -m ruff check src tests docs
 python -m pytest -q
 ```
 
@@ -122,15 +130,18 @@ python -m pytest -q
 ### 1. Global Lossless Checkpoint Triage (`wxray scan`)
 `scan` ranks tensor groups by estimated savings. Read the coverage line alongside the RAM estimates. JSON includes the evaluated bytes and layer IDs for each group and each reported codec result.
 
-* In sample mode, P1–P3 gather up to 8 MiB per selected tensor from across its rows. P7 spreads a 4 MiB budget across the selected tensors and offsets in each group. `--full` selects every tensor and raises the P7 budget to 16 MiB. Slow Zstd levels target 2 MiB of whole chunks. GGUF block de-interleaving remains capped at 4 MiB per tensor in both modes.
-* For BF16 and FP32, the RAM estimate counts per-tensor exponent escapes, LUT headers, sidecars and 128-byte padding. P1 reports FP32 byte entropies from low to high. The ceiling combines the upper 16-bit histogram with the two lower byte entropies. P2 flags constant low bytes in FP16 and FP32. Verify a sampled narrowing candidate with `inspect --probes P1,P2 --full` before converting.
+* In sample mode, P1–P3 gather up to 8 MiB per selected tensor from across its rows (4 MiB for de-interleaved GGUF blocks). P7 spreads a 4 MiB budget across the selected tensors and offsets in each group. `--full` selects every tensor, scans full de-interleaved GGUF streams, and raises the P7 budget to 16 MiB. Slow Zstd levels target 2 MiB of whole chunks.
+* For BF16, FP32, and FP64, the RAM estimate counts per-tensor exponent escapes, LUT headers, sidecars, and 128-byte padding. P1 reports multi-byte plane entropies from low to high; the ceiling combines the upper 16-bit histogram with the lower byte-plane entropies (`2` planes for 32-bit, `6` planes for 64-bit). P2 flags constant low bytes in 16/32/64-bit tensors. Verify a sampled narrowing candidate with `inspect --probes P1,P2 --full` before converting.
 * `checkpoint.duplicate_tensors` lists byte-identical payloads with matching shape and dtype. The scan checks all bytes of each candidate pair and counts the copies separately in RAM totals.
 
 ```bash
 # Token-budgeted X-Ray digest (<= 2,500 tokens, ideal for humans & LLMs):
 wxray scan /path/to/model --sample -f xray -o scan.xray.md
 
-# Select every tensor. P7 still benchmarks a bounded sample per group.
+# Single-pass X-Ray digest + JSON artifact together:
+wxray scan /path/to/model --sample -f xray -o scan.xray.md --json-output scan.json
+
+# Select every tensor. P7 still benchmarks a bounded 16 MiB sample per group.
 wxray scan /path/to/model --full -f json -o scan.json
 ```
 

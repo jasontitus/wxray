@@ -4,10 +4,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace wxray {
+
+std::mutex& dl_and_fork_mutex();
 
 struct KernelEvalResult {
     bool ok = false;

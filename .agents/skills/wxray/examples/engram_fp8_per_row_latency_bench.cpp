@@ -4,6 +4,10 @@
 // Build & run on macOS (Homebrew zstd):
 //   clang++ -std=c++20 -O3 -mcpu=native -I/opt/homebrew/include -L/opt/homebrew/lib -lzstd \
 //     .agents/skills/wxray/examples/engram_fp8_per_row_latency_bench.cpp -o /tmp/engram_bench && /tmp/engram_bench
+//
+// Build & run on Linux:
+//   clang++ -std=c++20 -O3 -march=native .agents/skills/wxray/examples/engram_fp8_per_row_latency_bench.cpp \
+//     -lzstd -o /tmp/engram_bench && /tmp/engram_bench
 
 #include <zstd.h>
 #include <algorithm>

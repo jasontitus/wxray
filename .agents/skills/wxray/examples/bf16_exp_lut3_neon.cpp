@@ -2,7 +2,12 @@
 //Verified on real pretrained Gemma-4-E4B-IT & Qwen3.8-27B BF16 weights: ~11.28-11.49 bpw (-28.5% to -29.5% RAM),
 // 20-24.5 GB/s single-core M1 Ultra decode (~160+ GB/s across 8 P-cores), 100% bit-exact SHA-256 parity.
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
+#elif defined(__SSSE3__)
+#include <emmintrin.h>
+#include <tmmintrin.h>
+#endif
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -192,18 +197,31 @@ extern "C" void wxray_unpack_expert_neon(
     uint32_t rows,
     uint32_t cols) {
     size_t byte_len = static_cast<size_t>(rows) * static_cast<size_t>(cols);
-    if (byte_len == 0 || packed_bytes == 0) return;
+    if (byte_len == 0 || packed_bytes == 0 || packed_in == nullptr || raw_out == nullptr) return;
 
     if (packed_in[0] == 0) {
+        if (1 + byte_len > packed_bytes) return;
         std::memcpy(raw_out, packed_in + 1, byte_len);
         return;
     }
+    if (packed_bytes < sizeof(HeaderBF16Lut3)) return;
 
     HeaderBF16Lut3 hdr{};
     std::memcpy(&hdr, packed_in, sizeof(hdr));
     size_t n16 = hdr.n_bf16;
+    if (n16 * 2 != byte_len) return;
     size_t code_off = (sizeof(HeaderBF16Lut3) + 15) & ~size_t(15);
 
+    size_t n_blocks128 = n16 / 128;
+    size_t tail_bytes = ((n16 - n_blocks128 * 128) * 3 + 7) / 8;
+    size_t packed_code_bytes = n_blocks128 * 48 + tail_bytes;
+    if (code_off + packed_code_bytes > packed_bytes) return;
+    if (static_cast<size_t>(hdr.sm_offset) + n16 > packed_bytes) return;
+
+    const uint8_t* __restrict cp = packed_in + code_off;
+    const uint8_t* __restrict smp = packed_in + hdr.sm_offset;
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
     uint8_t lut_pad[16] = {0};
     std::memcpy(lut_pad, hdr.lut, 8);
     const uint8x16_t v_lut = vld1q_u8(lut_pad);
@@ -212,10 +230,6 @@ extern "C" void wxray_unpack_expert_neon(
     const uint8x16_t m1 = vdupq_n_u8(0x01);
     const uint8x16_t m80 = vdupq_n_u8(0x80);
 
-    const uint8_t* __restrict cp = packed_in + code_off;
-    const uint8_t* __restrict smp = packed_in + hdr.sm_offset;
-
-    size_t n_blocks128 = n16 / 128;
     for (size_t b = 0; b < n_blocks128; ++b) {
         const uint8_t* p = cp + b * 48;
         uint8x16_t b0 = vld1q_u8(p);
@@ -255,9 +269,75 @@ extern "C" void wxray_unpack_expert_neon(
 
         #undef UNPACK_SUB16
     }
+#elif defined(__SSSE3__)
+    const __m128i v_lut = _mm_setr_epi8(
+        static_cast<char>(hdr.lut[0]), static_cast<char>(hdr.lut[1]),
+        static_cast<char>(hdr.lut[2]), static_cast<char>(hdr.lut[3]),
+        static_cast<char>(hdr.lut[4]), static_cast<char>(hdr.lut[5]),
+        static_cast<char>(hdr.lut[6]), static_cast<char>(hdr.lut[7]),
+        0, 0, 0, 0, 0, 0, 0, 0);
+    const __m128i m7 = _mm_set1_epi8(0x07);
+    const __m128i m3 = _mm_set1_epi8(0x03);
+    const __m128i m1 = _mm_set1_epi8(0x01);
+    const __m128i m7f = _mm_set1_epi8(0x7F);
+    const __m128i m80 = _mm_set1_epi8(static_cast<char>(0x80));
+
+    for (size_t b = 0; b < n_blocks128; ++b) {
+        const uint8_t* p = cp + b * 48;
+        __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+        __m128i b2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32));
+
+        __m128i cs[8];
+        cs[0] = _mm_and_si128(b0, m7);
+        cs[1] = _mm_and_si128(_mm_srli_epi16(b0, 3), m7);
+        cs[2] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(b0, 6), m3), _mm_slli_epi16(_mm_and_si128(b1, m1), 2));
+        cs[3] = _mm_and_si128(_mm_srli_epi16(b1, 1), m7);
+        cs[4] = _mm_and_si128(_mm_srli_epi16(b1, 4), m7);
+        cs[5] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(b1, 7), m1), _mm_slli_epi16(_mm_and_si128(b2, m3), 1));
+        cs[6] = _mm_and_si128(_mm_srli_epi16(b2, 2), m7);
+        cs[7] = _mm_and_si128(_mm_srli_epi16(b2, 5), m7);
+
+        const uint8_t* sbase = smp + b * 128;
+        uint8_t* obase = raw_out + b * 256;
+        for (int k = 0; k < 8; ++k) {
+            __m128i e = _mm_shuffle_epi8(v_lut, cs[k]);
+            __m128i sm = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sbase + k * 16));
+            __m128i lo = _mm_or_si128(_mm_and_si128(sm, m7f), _mm_and_si128(_mm_slli_epi16(e, 7), m80));
+            __m128i hi = _mm_or_si128(_mm_and_si128(sm, m80), _mm_and_si128(_mm_srli_epi16(e, 1), m7f));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(obase + k * 32 + 0), _mm_unpacklo_epi8(lo, hi));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(obase + k * 32 + 16), _mm_unpackhi_epi8(lo, hi));
+        }
+    }
+#else
+    for (size_t b = 0; b < n_blocks128; ++b) {
+        const uint8_t* p0 = cp + b * 48;
+        const uint8_t* p1 = p0 + 16;
+        const uint8_t* p2 = p0 + 32;
+        const uint8_t* sbase = smp + b * 128;
+        uint8_t* obase = raw_out + b * 256;
+        for (size_t lane = 0; lane < 16; ++lane) {
+            uint8_t c[8];
+            c[0] = p0[lane] & 7U;
+            c[1] = (p0[lane] >> 3) & 7U;
+            c[2] = ((p0[lane] >> 6) & 3U) | ((p1[lane] & 1U) << 2);
+            c[3] = (p1[lane] >> 1) & 7U;
+            c[4] = (p1[lane] >> 4) & 7U;
+            c[5] = ((p1[lane] >> 7) & 1U) | ((p2[lane] & 3U) << 1);
+            c[6] = (p2[lane] >> 2) & 7U;
+            c[7] = (p2[lane] >> 5) & 7U;
+            for (size_t k = 0; k < 8; ++k) {
+                size_t idx = k * 16 + lane;
+                uint8_t e = hdr.lut[c[k]];
+                uint8_t sm = sbase[idx];
+                obase[2 * idx] = static_cast<uint8_t>((sm & 0x7FU) | ((e & 1U) << 7));
+                obase[2 * idx + 1] = static_cast<uint8_t>((sm & 0x80U) | (e >> 1));
+            }
+        }
+    }
+#endif
 
     const uint8_t* tp = cp + n_blocks128 * 48;
-    size_t tail_bytes = ((n16 - n_blocks128 * 128) * 3 + 7) / 8;
     size_t bit_pos = 0;
     for (size_t i = n_blocks128 * 128; i < n16; ++i) {
         size_t bi = bit_pos >> 3;
@@ -275,6 +355,12 @@ extern "C" void wxray_unpack_expert_neon(
     }
 
     if (hdr.num_escapes > 0) {
+        size_t sub_bytes = (static_cast<size_t>(hdr.n_subtiles) + 1) * sizeof(uint32_t);
+        size_t idx_bytes = static_cast<size_t>(hdr.num_escapes) * sizeof(uint16_t);
+        if (static_cast<size_t>(hdr.esc_sub_offset) + sub_bytes > packed_bytes) return;
+        if (static_cast<size_t>(hdr.esc_idx_offset) + idx_bytes > packed_bytes) return;
+        if (static_cast<size_t>(hdr.esc_val_offset) + hdr.num_escapes > packed_bytes) return;
+
         const uint8_t* sub_raw = packed_in + hdr.esc_sub_offset;
         const uint8_t* idx_raw = packed_in + hdr.esc_idx_offset;
         const uint8_t* val_raw = packed_in + hdr.esc_val_offset;
@@ -283,14 +369,17 @@ extern "C" void wxray_unpack_expert_neon(
             uint32_t e_begin = 0, e_end = 0;
             std::memcpy(&e_begin, sub_raw + st * 4, 4);
             std::memcpy(&e_end, sub_raw + (st + 1) * 4, 4);
+            if (e_begin > e_end || e_end > hdr.num_escapes) return;
             size_t base = st * kSubtile;
             for (uint32_t e_i = e_begin; e_i < e_end; ++e_i) {
                 uint16_t local_idx = 0;
-                std::memcpy(&local_idx, idx_raw + e_i * 2, 2);
+                std::memcpy(&local_idx, idx_raw + static_cast<size_t>(e_i) * 2, 2);
                 size_t pos = base + local_idx;
-                uint8_t true_exp = val_raw[e_i];
-                raw_out[2 * pos] = static_cast<uint8_t>((raw_out[2 * pos] & 0x7FU) | ((true_exp & 1U) << 7));
-                raw_out[2 * pos + 1] = static_cast<uint8_t>((raw_out[2 * pos + 1] & 0x80U) | (true_exp >> 1));
+                if (pos < n16) {
+                    uint8_t true_exp = val_raw[e_i];
+                    raw_out[2 * pos] = static_cast<uint8_t>((raw_out[2 * pos] & 0x7FU) | ((true_exp & 1U) << 7));
+                    raw_out[2 * pos + 1] = static_cast<uint8_t>((raw_out[2 * pos + 1] & 0x80U) | (true_exp >> 1));
+                }
             }
         }
     }

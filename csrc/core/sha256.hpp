@@ -18,7 +18,14 @@ public:
     std::string finish_hex();
 
 private:
-    alignas(8) uint8_t ctx_storage_[128];
+    void process_block(const uint8_t block[64]);
+
+    uint32_t state_[8];
+    uint64_t total_bytes_ = 0;
+    size_t buf_len_ = 0;
+    uint8_t buf_[64];
+    bool finalized_ = false;
+    std::array<uint8_t, 32> digest_{};
 };
 
 }  // namespace wxray

@@ -113,7 +113,9 @@ EncodedTensorPacket encode_lut_oob(const std::vector<uint8_t>& syms, const SimSt
     pkt.header.resize(lut_header_bytes(K, n_subtiles), 0);
     std::memcpy(pkt.header.data(), &K, 4);
     std::memcpy(pkt.header.data() + 4, lut.data(), K);
-    auto* sub_offsets = reinterpret_cast<uint32_t*>(pkt.header.data() + 4 + K);
+    auto write_sub_offset = [&](size_t idx, uint32_t val) {
+        std::memcpy(pkt.header.data() + 4 + K + idx * 4, &val, 4);
+    };
 
     bool use_u32_idx = (st.escape_index_type == "uint32" || subtile > 65536);
     std::vector<uint16_t> esc_u16;
@@ -122,7 +124,7 @@ EncodedTensorPacket encode_lut_oob(const std::vector<uint8_t>& syms, const SimSt
 
     uint32_t running_esc = 0;
     for (size_t st_i = 0; st_i < n_subtiles; ++st_i) {
-        sub_offsets[st_i] = running_esc;
+        write_sub_offset(st_i, running_esc);
         size_t base = st_i * subtile;
         size_t end = std::min(N, base + subtile);
         for (size_t i = base; i < end; ++i) {
@@ -148,7 +150,7 @@ EncodedTensorPacket encode_lut_oob(const std::vector<uint8_t>& syms, const SimSt
             }
         }
     }
-    sub_offsets[n_subtiles] = running_esc;
+    write_sub_offset(n_subtiles, running_esc);
     pkt.num_escapes = running_esc;
 
     if (use_u32_idx) {
@@ -189,7 +191,11 @@ std::vector<uint8_t> decode_lut_oob(const EncodedTensorPacket& pkt, size_t N, co
     uint32_t K = 0;
     std::memcpy(&K, pkt.header.data(), 4);
     const uint8_t* lut = pkt.header.data() + 4;
-    const auto* sub_offsets = reinterpret_cast<const uint32_t*>(pkt.header.data() + 4 + K);
+    auto read_sub_offset = [&](size_t idx) -> uint32_t {
+        uint32_t val = 0;
+        std::memcpy(&val, pkt.header.data() + 4 + K + idx * 4, 4);
+        return val;
+    };
     size_t n_subtiles = (N + subtile - 1) / subtile;
 
     std::vector<uint8_t> out(N, 0);
@@ -202,18 +208,27 @@ std::vector<uint8_t> decode_lut_oob(const EncodedTensorPacket& pkt, size_t N, co
             word |= static_cast<uint16_t>(pkt.primary[byte_pos + 1]) << 8;
         }
         uint8_t code = static_cast<uint8_t>((word >> bit_shift) & mask);
-        out[i] = lut[code];
+        out[i] = (code < K) ? lut[code] : 0;
     }
 
-    const auto* idx16 = reinterpret_cast<const uint16_t*>(pkt.escape_idx_buf.data());
-    const auto* idx32 = reinterpret_cast<const uint32_t*>(pkt.escape_idx_buf.data());
     for (size_t st_i = 0; st_i < n_subtiles; ++st_i) {
         size_t base = st_i * subtile;
-        uint32_t e_begin = sub_offsets[st_i];
-        uint32_t e_end = sub_offsets[st_i + 1];
+        uint32_t e_begin = read_sub_offset(st_i);
+        uint32_t e_end = read_sub_offset(st_i + 1);
         for (uint32_t e = e_begin; e < e_end; ++e) {
-            size_t local_idx = use_u32_idx ? idx32[e] : idx16[e];
-            out[base + local_idx] = pkt.escape_val_buf[e];
+            size_t local_idx = 0;
+            if (use_u32_idx) {
+                uint32_t u32 = 0;
+                std::memcpy(&u32, pkt.escape_idx_buf.data() + static_cast<size_t>(e) * 4, 4);
+                local_idx = u32;
+            } else {
+                uint16_t u16 = 0;
+                std::memcpy(&u16, pkt.escape_idx_buf.data() + static_cast<size_t>(e) * 2, 2);
+                local_idx = u16;
+            }
+            if (base + local_idx < N) {
+                out[base + local_idx] = pkt.escape_val_buf[e];
+            }
         }
     }
     return out;
@@ -224,7 +239,7 @@ EncodedTensorPacket encode_lut_inband(const std::vector<uint8_t>& syms, const Si
     pkt.codec_kind = 2;
     uint32_t k_bits = std::clamp<uint32_t>(st.index_bits, 1, 4);
     uint32_t sentinel = (1U << k_bits) - 1U;
-    uint32_t K = sentinel;
+    uint32_t K = st.table_entries ? std::min<uint32_t>(st.table_entries, sentinel) : sentinel;
 
     uint64_t hist[256] = {0};
     for (uint8_t v : syms) hist[v]++;
@@ -258,7 +273,8 @@ EncodedTensorPacket encode_lut_inband(const std::vector<uint8_t>& syms, const Si
         }
     }
     pkt.primary = std::move(bw.buf);
-    pkt.escape_buffer_bytes = pkt.num_escapes;
+    // In-band escapes are already serialized inline inside `pkt.primary`; no separate sidecar bytes!
+    pkt.escape_buffer_bytes = 0;
     return pkt;
 }
 
@@ -269,7 +285,7 @@ std::vector<uint8_t> decode_lut_inband(const EncodedTensorPacket& pkt, size_t N,
     std::vector<uint8_t> out(N, 0);
     for (size_t i = 0; i < N; ++i) {
         uint32_t code = br.get_bits(k_bits);
-        if (code == sentinel) {
+        if (code == sentinel || code >= pkt.header.size()) {
             out[i] = static_cast<uint8_t>(br.get_bits(8));
         } else {
             out[i] = pkt.header[code];
@@ -301,6 +317,7 @@ EncodedTensorPacket encode_bimodal_fp4(const uint8_t* raw_packed_bytes, size_t b
                 top_lanes[top_cnt++] = static_cast<uint8_t>(lane);
             }
         }
+        pkt.num_escapes += top_cnt;
         if (top_cnt <= max_top) {
             // Mode 1: tag=1, count_bits (0/1/2 bits), 32 * 3-bit {b3, b1, b0}, top_cnt * 5-bit lane idx
             bw.put_bits(1, 1);
@@ -315,7 +332,6 @@ EncodedTensorPacket encode_bimodal_fp4(const uint8_t* raw_packed_bytes, size_t b
             for (uint32_t k = 0; k < top_cnt; ++k) {
                 bw.put_bits(top_lanes[k], 5);
             }
-            pkt.num_escapes += top_cnt;
         } else {
             // Mode 0: tag=0 + raw 128 bits
             bw.put_bits(0, 1);
@@ -348,7 +364,7 @@ std::vector<uint8_t> decode_bimodal_fp4(const EncodedTensorPacket& pkt, size_t b
             }
             for (uint32_t k = 0; k < top_cnt; ++k) {
                 uint32_t lane = br.get_bits(5);
-                nibs[lane] |= 0x04;
+                if (lane < 32) nibs[lane] |= 0x04;
             }
             for (size_t j = 0; j < 16; ++j) {
                 out[b * 16 + j] = static_cast<uint8_t>(nibs[2 * j] | (nibs[2 * j + 1] << 4));
@@ -384,7 +400,7 @@ EncodedTensorPacket encode_pfor_tiled(const std::vector<uint8_t>& syms, const Si
 
         uint8_t best_min = sorted[0];
         uint32_t best_bits = 8;
-        size_t best_cost_bits = 12 + chunk * 8;
+        size_t best_cost_bits = 16 + chunk * 8;
         for (size_t m = 0; m <= std::min<size_t>(max_m, chunk - 1); ++m) {
             for (size_t lo = 0; lo <= m; ++lo) {
                 size_t hi = m - lo;
@@ -445,7 +461,6 @@ EncodedTensorPacket encode_pfor_tiled(const std::vector<uint8_t>& syms, const Si
 std::vector<uint8_t> decode_pfor_tiled(const EncodedTensorPacket& pkt, size_t N, const SimStageSpec& st) {
     uint32_t T = std::clamp<uint32_t>(st.tile_elements ? st.tile_elements : 128, 16, 1024);
     BitReader br{pkt.primary.data(), pkt.primary.size(), 0};
-    const auto* idx16 = reinterpret_cast<const uint16_t*>(pkt.escape_idx_buf.data());
     size_t exc_cursor = 0;
     std::vector<uint8_t> out(N, 0);
 
@@ -459,8 +474,11 @@ std::vector<uint8_t> decode_pfor_tiled(const EncodedTensorPacket& pkt, size_t N,
             out[base + i] = static_cast<uint8_t>(bmin + d);
         }
         for (uint32_t e = 0; e < n_exc; ++e) {
-            uint16_t li = idx16[exc_cursor];
-            out[base + li] = pkt.escape_val_buf[exc_cursor];
+            uint16_t li = 0;
+            std::memcpy(&li, pkt.escape_idx_buf.data() + exc_cursor * 2, 2);
+            if (base + li < N) {
+                out[base + li] = pkt.escape_val_buf[exc_cursor];
+            }
             exc_cursor++;
         }
     }
@@ -470,6 +488,7 @@ std::vector<uint8_t> decode_pfor_tiled(const EncodedTensorPacket& pkt, size_t N,
 EncodedTensorPacket encode_trit_pack5(const uint8_t* src, size_t len) {
     EncodedTensorPacket pkt{};
     pkt.codec_kind = 5;
+    if (len == 0) return pkt;
     if (len < 20) {
         pkt.header = {0};
         pkt.primary.assign(src, src + len);
@@ -488,6 +507,14 @@ EncodedTensorPacket encode_trit_pack5(const uint8_t* src, size_t len) {
         return pkt;
     }
 
+    size_t n_grp5 = len / 5;
+    size_t rem = len - n_grp5 * 5;
+    if (4 + n_grp5 * 4 + rem >= len) {
+        pkt.header = {0};
+        pkt.primary.assign(src, src + len);
+        return pkt;
+    }
+
     uint8_t sym_lut[3] = {0, 0, 0};
     uint8_t code_to_trit[4] = {0, 0, 0, 0};
     uint8_t n_act = 0;
@@ -499,8 +526,6 @@ EncodedTensorPacket encode_trit_pack5(const uint8_t* src, size_t len) {
         }
     }
 
-    size_t n_grp5 = len / 5;
-    size_t rem = len - n_grp5 * 5;
     pkt.header = {1, sym_lut[0], sym_lut[1], sym_lut[2]};
     pkt.primary.resize(n_grp5 * 4 + rem);
     for (size_t g = 0; g < n_grp5; ++g) {
@@ -589,9 +614,70 @@ SimReport run_pipeline_simulation(
     const std::vector<TensorDescriptor>& tensors,
     const SimPipelineSpec& spec,
     bool evict_pages) {
+    if (spec.scope != "per_tensor" && spec.scope != "per_expert") {
+        throw std::invalid_argument("Unsupported sim scope: " + spec.scope);
+    }
+    if (spec.shared_context_type != "none" &&
+        spec.shared_context_type != "per_layer_role_col_mode" &&
+        spec.shared_context_type != "per_layer_role_consensus_2d") {
+        throw std::invalid_argument("Unsupported shared_context_type: " + spec.shared_context_type);
+    }
+
+    // Validate all pipeline stages up front
+    const SimStageSpec* terminal_stage = nullptr;
+    uint32_t align_boundary = 1;
+    std::vector<const SimStageSpec*> pre_stages;
+    bool pipe_bf16_split = false;
+    bool pipe_fp32_split = false;
+
+    for (const auto& st : spec.stages) {
+        if (st.op == "lut_oob" || st.op == "lut_inband" || st.op == "bimodal_fp4_block32" ||
+            st.op == "pfor_tiled" || st.op == "trit_pack5") {
+            if (terminal_stage != nullptr) {
+                throw std::invalid_argument("Sim pipeline permits at most one terminal encoding stage");
+            }
+            terminal_stage = &st;
+        } else if (st.op == "align_pad") {
+            align_boundary = std::max<uint32_t>(1, st.boundary_bytes);
+        } else if (st.op == "bf16_exponent_split") {
+            pipe_bf16_split = true;
+            pre_stages.push_back(&st);
+        } else if (st.op == "fp32_exponent_split") {
+            pipe_fp32_split = true;
+            pre_stages.push_back(&st);
+        } else if (st.op == "sub_shared_col_mode" || st.op == "xor_shared_col_mode") {
+            if (spec.shared_context_type != "per_layer_role_col_mode") {
+                throw std::invalid_argument("Stage '" + st.op + "' requires shared_context_type='per_layer_role_col_mode'");
+            }
+            pre_stages.push_back(&st);
+        } else if (st.op == "sub_shared_consensus_2d") {
+            if (spec.shared_context_type != "per_layer_role_consensus_2d") {
+                throw std::invalid_argument("Stage 'sub_shared_consensus_2d' requires shared_context_type='per_layer_role_consensus_2d'");
+            }
+            pre_stages.push_back(&st);
+        } else if (st.op == "row_delta" || st.op == "col_delta") {
+            pre_stages.push_back(&st);
+        } else {
+            throw std::invalid_argument("Unknown sim stage op: " + st.op);
+        }
+    }
+    if (pipe_bf16_split && pipe_fp32_split) {
+        throw std::invalid_argument("Cannot combine bf16_exponent_split and fp32_exponent_split in the same pipeline");
+    }
+
     SimReport rep{};
     rep.name = spec.name;
     if (tensors.empty()) return rep;
+
+    for (const auto& td : tensors) {
+        uint32_t w = logical_bit_width(td.dtype);
+        if (pipe_bf16_split && w != 16) {
+            throw std::invalid_argument("bf16_exponent_split requires 16-bit tensors (got " + std::to_string(w) + "-bit on " + td.name + ")");
+        }
+        if (pipe_fp32_split && w != 32) {
+            throw std::invalid_argument("fp32_exponent_split requires 32-bit tensors (got " + std::to_string(w) + "-bit on " + td.name + ")");
+        }
+    }
 
     rep.evaluated_tensors = tensors.size();
     uint32_t elem_W = logical_bit_width(tensors[0].dtype);
@@ -600,14 +686,6 @@ SimReport run_pipeline_simulation(
     using CtxKey = std::tuple<int32_t, std::string, uint64_t, uint64_t>;
     std::map<CtxKey, std::vector<uint8_t>> shared_contexts;
     std::map<int32_t, uint64_t> shared_bytes_per_layer;
-
-    // Check whether pipeline extracts BF16/FP32 8-bit exponent planes first
-    bool pipe_bf16_split = false;
-    bool pipe_fp32_split = false;
-    for (const auto& st : spec.stages) {
-        if (st.op == "bf16_exponent_split") pipe_bf16_split = true;
-        if (st.op == "fp32_exponent_split") pipe_fp32_split = true;
-    }
 
     if (spec.shared_context_type != "none") {
         std::map<CtxKey, std::vector<const TensorDescriptor*>> groups;
@@ -618,20 +696,23 @@ SimReport run_pipeline_simulation(
         for (const auto& [k, grp] : groups) {
             int32_t l_idx = std::get<0>(k);
             size_t cols = std::max<size_t>(1, static_cast<size_t>(std::get<3>(k)));
-            size_t raw_blen = grp[0]->byte_length;
-            size_t stream_len = pipe_bf16_split ? (raw_blen / 2) : (pipe_fp32_split ? (raw_blen / 4) : raw_blen);
+            uint32_t grp_W = logical_bit_width(grp[0]->dtype);
+            size_t min_blen = grp[0]->byte_length;
+            for (const auto* tdp : grp) min_blen = std::min<size_t>(min_blen, tdp->byte_length);
+            size_t stream_len = pipe_bf16_split ? (min_blen / 2) : (pipe_fp32_split ? (min_blen / 4) : min_blen);
             if (!pipe_bf16_split && !pipe_fp32_split) {
-                if (elem_W == 2) cols = std::max<size_t>(1, cols / 4);
-                else if (elem_W == 4) cols = std::max<size_t>(1, cols / 2);
-                else if (elem_W > 8) cols = std::max<size_t>(1, (cols * elem_W) / 8);
+                if (grp_W == 2) cols = std::max<size_t>(1, cols / 4);
+                else if (grp_W == 4) cols = std::max<size_t>(1, cols / 2);
+                else if (grp_W > 8) cols = std::max<size_t>(1, (cols * grp_W) / 8);
             }
 
             if (spec.shared_context_type == "per_layer_role_col_mode" && stream_len > 0) {
                 cols = std::min(cols, stream_len);
-                size_t rows = stream_len / cols;
                 std::vector<uint32_t> cnts(cols * 256, 0);
                 for (const auto* tdp : grp) {
                     auto v = MmapArena::instance().acquire(tdp->shard_path, tdp->byte_offset, tdp->byte_length, true);
+                    size_t td_slen = pipe_bf16_split ? (v.size() / 2) : (pipe_fp32_split ? (v.size() / 4) : v.size());
+                    size_t rows = td_slen / cols;
                     const uint8_t* p = v.data();
                     for (size_t r = 0; r < rows; ++r) {
                         for (size_t c = 0; c < cols; ++c) {
@@ -650,6 +731,7 @@ SimReport run_pipeline_simulation(
                             cnts[c * 256 + sym]++;
                         }
                     }
+                    if (evict_pages) v.evict_pages();
                 }
                 std::vector<uint8_t> cmode(cols, 0);
                 for (size_t c = 0; c < cols; ++c) {
@@ -679,8 +761,10 @@ SimReport run_pipeline_simulation(
                     size_t slen = std::min(kStrip, stream_len - base);
                     std::memset(strip.data(), 0, slen * 256 * sizeof(uint16_t));
                     for (const auto& vw : views) {
+                        size_t vw_slen = pipe_bf16_split ? (vw.size() / 2) : (pipe_fp32_split ? (vw.size() / 4) : vw.size());
                         const uint8_t* p = vw.data();
-                        for (size_t i = 0; i < slen; ++i) {
+                        size_t lim = (base < vw_slen) ? std::min(slen, vw_slen - base) : 0;
+                        for (size_t i = 0; i < lim; ++i) {
                             size_t idx = base + i;
                             uint8_t sym = 0;
                             if (pipe_bf16_split) {
@@ -708,6 +792,9 @@ SimReport run_pipeline_simulation(
                         }
                         c2d[base + i] = bv;
                     }
+                }
+                if (evict_pages) {
+                    for (const auto& vw : views) vw.evict_pages();
                 }
                 shared_bytes_per_layer[l_idx] += c2d.size();
                 shared_contexts[k] = std::move(c2d);
@@ -742,21 +829,6 @@ SimReport run_pipeline_simulation(
     }
     rep.evaluated_units = units.size();
 
-    // Identify terminal encoder stage and alignment stage
-    const SimStageSpec* terminal_stage = nullptr;
-    uint32_t align_boundary = 1;
-    std::vector<const SimStageSpec*> pre_stages;
-    for (const auto& st : spec.stages) {
-        if (st.op == "lut_oob" || st.op == "lut_inband" || st.op == "bimodal_fp4_block32" || st.op == "pfor_tiled" ||
-            st.op == "trit_pack5") {
-            terminal_stage = &st;
-        } else if (st.op == "align_pad") {
-            align_boundary = std::max<uint32_t>(1, st.boundary_bytes);
-        } else {
-            pre_stages.push_back(&st);
-        }
-    }
-
     Sha256Streamer raw_hasher;
     Sha256Streamer dec_hasher;
     bool all_tensors_exact = true;
@@ -764,21 +836,27 @@ SimReport run_pipeline_simulation(
     std::vector<double> unit_escape_rates;
     unit_escape_rates.reserve(units.size());
     uint64_t total_logical_elems = 0;
+    double weighted_phys_bits = 0.0;
     uint64_t total_escapes = 0;
 
     for (const auto& [unit_name, u_tensors] : units) {
         uint64_t unit_esc_buf_bytes = 0;
         uint64_t unit_escapes = 0;
-        uint64_t unit_elems = 0;
+        double unit_eff_elems = 0.0;
 
         for (const auto* tdp : u_tensors) {
             auto view = MmapArena::instance().acquire(tdp->shard_path, tdp->byte_offset, tdp->byte_length, true);
             const uint8_t* raw_ptr = view.data();
             size_t blen = view.size();
             rep.raw_total_bytes += blen;
+            uint32_t td_W = logical_bit_width(tdp->dtype);
             uint64_t t_elems = logical_element_count(blen, tdp->dtype);
+            double t_eff_elems = (tdp->physical_bpw > 0.0)
+                                     ? (static_cast<double>(blen) * 8.0 / tdp->physical_bpw)
+                                     : static_cast<double>(t_elems);
+            weighted_phys_bits += t_eff_elems;
             total_logical_elems += t_elems;
-            unit_elems += t_elems;
+            unit_eff_elems += t_eff_elems;
 
             if (spec.verify_sha256) {
                 raw_hasher.update(raw_ptr, blen);
@@ -789,9 +867,9 @@ SimReport run_pipeline_simulation(
             auto cit = shared_contexts.find(ckey);
             if (cit != shared_contexts.end()) ctx_vec = &cit->second;
 
-            size_t stride = (elem_W == 2) ? std::max<size_t>(1, static_cast<size_t>(tdp->cols / 4))
-                          : (elem_W == 4) ? std::max<size_t>(1, static_cast<size_t>(tdp->cols / 2))
-                                          : std::max<size_t>(1, static_cast<size_t>((tdp->cols * elem_W) / 8));
+            size_t stride = (td_W == 2) ? std::max<size_t>(1, static_cast<size_t>(tdp->cols / 4))
+                          : (td_W == 4) ? std::max<size_t>(1, static_cast<size_t>(tdp->cols / 2))
+                                        : std::max<size_t>(1, static_cast<size_t>((tdp->cols * td_W) / 8));
             stride = std::min(stride, std::max<size_t>(1, blen));
 
             // Forward pre-conditioning transforms
@@ -992,7 +1070,7 @@ SimReport run_pipeline_simulation(
             }
         }
 
-        double u_rate = unit_elems ? static_cast<double>(unit_escapes) / static_cast<double>(unit_elems) : 0.0;
+        double u_rate = (unit_eff_elems > 0.0) ? static_cast<double>(unit_escapes) / unit_eff_elems : 0.0;
         unit_escape_rates.push_back(u_rate);
         if (unit_esc_buf_bytes >= rep.max_escape_buffer_bytes_per_unit) {
             rep.max_escape_buffer_bytes_per_unit = unit_esc_buf_bytes;
@@ -1007,12 +1085,13 @@ SimReport run_pipeline_simulation(
     rep.compression_ratio = rep.compressed_total_bytes
                                 ? static_cast<double>(rep.raw_total_bytes) / static_cast<double>(rep.compressed_total_bytes)
                                 : 1.0;
-    rep.effective_bpw = total_logical_elems
-                            ? (static_cast<double>(rep.compressed_total_bytes) * 8.0) / static_cast<double>(total_logical_elems)
+    double eff_elem_denom = (weighted_phys_bits > 0.0) ? weighted_phys_bits : static_cast<double>(total_logical_elems);
+    rep.effective_bpw = (eff_elem_denom > 0.0)
+                            ? (static_cast<double>(rep.compressed_total_bytes) * 8.0) / eff_elem_denom
                             : static_cast<double>(elem_W);
 
-    rep.escape_rate_mean = total_logical_elems
-                               ? static_cast<double>(total_escapes) / static_cast<double>(total_logical_elems)
+    rep.escape_rate_mean = (eff_elem_denom > 0.0)
+                               ? static_cast<double>(total_escapes) / eff_elem_denom
                                : 0.0;
     rep.escape_rate_p95 = vec_quantile(unit_escape_rates, 0.95);
     rep.escape_rate_p99 = vec_quantile(unit_escape_rates, 0.99);

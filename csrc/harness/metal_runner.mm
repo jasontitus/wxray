@@ -36,6 +36,27 @@ struct MetalUnpackParams {
 
 using CtxKey = std::tuple<int32_t, std::string, uint64_t, uint64_t>;
 
+bool compute_byte_grid_metal(const TensorDescriptor& td, size_t blen, uint32_t& rows_out, uint32_t& cols_out) {
+    if (blen == 0 || blen > UINT32_MAX) {
+        rows_out = 0;
+        cols_out = 0;
+        return false;
+    }
+    if (td.rows > 0 && td.rows <= UINT32_MAX && (blen % td.rows == 0) && (blen / td.rows) <= UINT32_MAX) {
+        rows_out = static_cast<uint32_t>(td.rows);
+        cols_out = static_cast<uint32_t>(blen / td.rows);
+        return true;
+    }
+    if (td.cols > 0 && td.cols <= UINT32_MAX && (blen % td.cols == 0) && (blen / td.cols) <= UINT32_MAX) {
+        cols_out = static_cast<uint32_t>(td.cols);
+        rows_out = static_cast<uint32_t>(blen / td.cols);
+        return true;
+    }
+    rows_out = 1;
+    cols_out = static_cast<uint32_t>(blen);
+    return true;
+}
+
 std::map<CtxKey, std::vector<uint8_t>> compute_col_modes_metal(const std::vector<TensorDescriptor>& tensors) {
     std::map<CtxKey, std::vector<const TensorDescriptor*>> groups;
     for (const auto& td : tensors) {
@@ -43,17 +64,18 @@ std::map<CtxKey, std::vector<uint8_t>> compute_col_modes_metal(const std::vector
     }
     std::map<CtxKey, std::vector<uint8_t>> out;
     for (const auto& [k, grp] : groups) {
-        size_t cols = std::max<size_t>(1, static_cast<size_t>(std::get<3>(k)));
-        size_t blen = grp[0]->byte_length;
-        cols = std::min(cols, std::max<size_t>(1, blen));
-        size_t rows = blen / cols;
+        uint32_t r0 = 0, c0 = 0;
+        if (!compute_byte_grid_metal(*grp[0], grp[0]->byte_length, r0, c0) || c0 == 0) continue;
+        size_t cols = c0;
         std::vector<uint32_t> cnts(cols * 256, 0);
         for (const auto* tdp : grp) {
             auto v = MmapArena::instance().acquire(tdp->shard_path, tdp->byte_offset, tdp->byte_length, true);
+            size_t rows = v.size() / cols;
             for (size_t r = 0; r < rows; ++r) {
                 const uint8_t* rp = v.data() + r * cols;
                 for (size_t c = 0; c < cols; ++c) cnts[c * 256 + rp[c]]++;
             }
+            v.evict_pages();
         }
         std::vector<uint8_t> cm(cols, 0);
         for (size_t c = 0; c < cols; ++c) {
@@ -86,6 +108,15 @@ KernelEvalResult evaluate_metal_kernel(
         res.error_message = "No tensors supplied for Metal evaluation";
         return res;
     }
+    for (const auto& td : tensors) {
+        uint32_t r = 0, c = 0;
+        if (!compute_byte_grid_metal(td, td.byte_length, r, c)) {
+            res.failed_tensor = td.name;
+            res.error_message = "Tensor '" + td.name + "' has unsupported byte_length (" +
+                                std::to_string(td.byte_length) + "; must be in [1, UINT32_MAX])";
+            return res;
+        }
+    }
 
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -95,18 +126,27 @@ KernelEvalResult evaluate_metal_kernel(
             return res;
         }
         res.metal_gpu_available = true;
-        res.metal_device_name = [[device name] UTF8String];
+        res.metal_device_name = [device name] ? [[device name] UTF8String] : "MetalDevice";
 
         NSError* err = nil;
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
         NSString* src_ns = [NSString stringWithUTF8String:metal_source.c_str()];
+        if (!src_ns) {
+            res.error_message = "Invalid UTF-8 in Metal shader source";
+            return res;
+        }
         id<MTLLibrary> lib = [device newLibraryWithSource:src_ns options:opts error:&err];
         if (!lib) {
-            res.error_message = err ? [[err localizedDescription] UTF8String] : "Metal shader compilation failed";
+            res.error_message = (err && [err localizedDescription]) ? [[err localizedDescription] UTF8String]
+                                                                    : "Metal shader compilation failed";
             return res;
         }
 
         NSString* fn_ns = [NSString stringWithUTF8String:kernel_fn_name.c_str()];
+        if (!fn_ns) {
+            res.error_message = "Invalid UTF-8 in Metal kernel function name";
+            return res;
+        }
         id<MTLFunction> fn = [lib newFunctionWithName:fn_ns];
         if (!fn) {
             res.error_message = "Metal kernel function '" + kernel_fn_name + "' not found in compiled library";
@@ -115,7 +155,8 @@ KernelEvalResult evaluate_metal_kernel(
 
         id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) {
-            res.error_message = err ? [[err localizedDescription] UTF8String] : "Failed to create MTLComputePipelineState";
+            res.error_message = (err && [err localizedDescription]) ? [[err localizedDescription] UTF8String]
+                                                                    : "Failed to create MTLComputePipelineState";
             return res;
         }
 
@@ -123,24 +164,41 @@ KernelEvalResult evaluate_metal_kernel(
         res.metal_max_threads_per_tg = static_cast<uint32_t>([pso maxTotalThreadsPerThreadgroup]);
         res.metal_static_tg_mem_bytes = static_cast<uint32_t>([pso staticThreadgroupMemoryLength]);
 
-        void* handle = ::dlopen(packer_dylib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!handle) {
-            res.error_message = std::string("Packer dlopen failed: ") + ::dlerror();
-            return res;
+        struct DlMetalGuard {
+            void* h = nullptr;
+            ~DlMetalGuard() {
+                if (h) {
+                    std::lock_guard<std::mutex> lk(dl_and_fork_mutex());
+                    ::dlclose(h);
+                }
+            }
+        } handle_guard;
+
+        PackFn pack_fn = nullptr;
+        {
+            std::lock_guard<std::mutex> dl_lk(dl_and_fork_mutex());
+            handle_guard.h = ::dlopen(packer_dylib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!handle_guard.h) {
+                res.error_message = std::string("Packer dlopen failed: ") + ::dlerror();
+                return res;
+            }
+            pack_fn = reinterpret_cast<PackFn>(::dlsym(handle_guard.h, "wxray_pack_expert"));
         }
-        auto pack_fn = reinterpret_cast<PackFn>(::dlsym(handle, "wxray_pack_expert"));
         if (!pack_fn) {
             res.error_message = "Missing wxray_pack_expert symbol in packer dylib";
-            ::dlclose(handle);
             return res;
         }
 
         id<MTLCommandQueue> queue = [device newCommandQueue];
+        if (!queue) {
+            res.error_message = "Failed to create MTLCommandQueue";
+            return res;
+        }
         auto col_modes = use_shared_col_mode ? compute_col_modes_metal(tensors) : std::map<CtxKey, std::vector<uint8_t>>{};
 
         Sha256Streamer raw_sha;
         Sha256Streamer dec_sha;
-        uint64_t total_elems = 0;
+        double total_elems = 0.0;
 
         id<MTLBuffer> bench_packed_buf = nil;
         id<MTLBuffer> bench_ctx_buf = nil;
@@ -151,8 +209,8 @@ KernelEvalResult evaluate_metal_kernel(
             const auto& td = tensors[i];
             auto vw = MmapArena::instance().acquire(td.shard_path, td.byte_offset, td.byte_length, true);
             size_t blen = vw.size();
-            uint32_t cols = static_cast<uint32_t>(std::max<uint64_t>(1, td.cols));
-            uint32_t rows = static_cast<uint32_t>(blen / cols);
+            uint32_t rows = 1, cols = 1;
+            compute_byte_grid_metal(td, blen, rows, cols);
 
             const std::vector<uint8_t>* ctx_p = nullptr;
             auto it = col_modes.find({td.layer_idx, td.role, td.rows, td.cols});
@@ -163,10 +221,9 @@ KernelEvalResult evaluate_metal_kernel(
                 vw.data(), blen, rows, cols,
                 ctx_p ? ctx_p->data() : nullptr, ctx_p ? ctx_p->size() : 0,
                 pbuf.data(), pbuf.size());
-            if (psz == 0 || psz > pbuf.size()) {
+            if (psz == 0 || psz > pbuf.size() || psz > UINT32_MAX) {
                 res.failed_tensor = td.name;
                 res.error_message = "Invalid packed size returned by wxray_pack_expert";
-                ::dlclose(handle);
                 return res;
             }
 
@@ -176,12 +233,22 @@ KernelEvalResult evaluate_metal_kernel(
                                                         length:(ctx_p && !ctx_p->empty() ? ctx_p->size() : 1)
                                                        options:MTLResourceStorageModeShared];
             id<MTLBuffer> mtl_out = [device newBufferWithLength:blen options:MTLResourceStorageModeShared];
+            if (!mtl_in || !mtl_ctx || !mtl_out) {
+                res.failed_tensor = td.name;
+                res.error_message = "Metal buffer allocation failed on tensor " + td.name;
+                return res;
+            }
             std::memset([mtl_out contents], 0, blen);
 
             MetalUnpackParams params{static_cast<uint32_t>(blen), rows, cols, static_cast<uint32_t>(psz)};
 
             id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+            if (!cb || !enc) {
+                res.failed_tensor = td.name;
+                res.error_message = "Failed to allocate Metal command buffer or compute encoder";
+                return res;
+            }
             [enc setComputePipelineState:pso];
             [enc setBuffer:mtl_in offset:0 atIndex:0];
             [enc setBuffer:mtl_ctx offset:0 atIndex:1];
@@ -189,7 +256,7 @@ KernelEvalResult evaluate_metal_kernel(
             [enc setBytes:&params length:sizeof(params) atIndex:3];
 
             // Convention: 1 thread unpacks 4 elements (1 byte of 2-bit codes) or 1 element; grid = blen threads
-            NSUInteger tg_w = std::min<NSUInteger>(256, [pso maxTotalThreadsPerThreadgroup]);
+            NSUInteger tg_w = std::max<NSUInteger>(1, std::min<NSUInteger>(256, [pso maxTotalThreadsPerThreadgroup]));
             MTLSize grid = MTLSizeMake(blen, 1, 1);
             MTLSize tg = MTLSizeMake(tg_w, 1, 1);
             [enc dispatchThreads:grid threadsPerThreadgroup:tg];
@@ -200,9 +267,9 @@ KernelEvalResult evaluate_metal_kernel(
             if ([cb status] != MTLCommandBufferStatusCompleted) {
                 res.crashed = true;
                 res.failed_tensor = td.name;
-                res.error_message = [cb error] ? [[[cb error] localizedDescription] UTF8String]
-                                               : "Metal command buffer execution faulted";
-                ::dlclose(handle);
+                res.error_message = ([cb error] && [[cb error] localizedDescription])
+                                        ? [[[cb error] localizedDescription] UTF8String]
+                                        : "Metal command buffer execution faulted";
                 return res;
             }
 
@@ -224,7 +291,6 @@ KernelEvalResult evaluate_metal_kernel(
                     }
                 }
                 res.error_message = "Metal unpack output mismatch";
-                ::dlclose(handle);
                 return res;
             }
 
@@ -237,7 +303,9 @@ KernelEvalResult evaluate_metal_kernel(
 
             res.total_raw_bytes += blen;
             res.total_packed_bytes += psz;
-            total_elems += logical_element_count(blen, td.dtype);
+            total_elems += (td.physical_bpw > 0.0)
+                               ? (static_cast<double>(blen) * 8.0 / td.physical_bpw)
+                               : static_cast<double>(logical_element_count(blen, td.dtype));
             vw.evict_pages();
         }
 
@@ -248,18 +316,19 @@ KernelEvalResult evaluate_metal_kernel(
         res.raw_sha256 = raw_sha.finish_hex();
         res.unpacked_sha256 = dec_sha.finish_hex();
         res.sha256_verified = (res.raw_sha256 == res.unpacked_sha256);
-        res.effective_bpw = total_elems ? (static_cast<double>(res.total_packed_bytes) * 8.0) / total_elems : 8.0;
+        res.effective_bpw = (total_elems > 0.0) ? (static_cast<double>(res.total_packed_bytes) * 8.0) / total_elems : 8.0;
 
         if (run_benchmark && bench_packed_buf != nil) {
             std::lock_guard<std::mutex> b_lock(hardware_benchmark_mutex());
-            NSUInteger tg_w = std::min<NSUInteger>(256, [pso maxTotalThreadsPerThreadgroup]);
+            NSUInteger tg_w = std::max<NSUInteger>(1, std::min<NSUInteger>(256, [pso maxTotalThreadsPerThreadgroup]));
             MTLSize grid = MTLSizeMake(bench_params.num_elems, 1, 1);
             MTLSize tg = MTLSizeMake(tg_w, 1, 1);
 
             // Warmup GPU clocks
             for (int w = 0; w < 4; ++w) {
                 id<MTLCommandBuffer> wcb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [wcb computeCommandEncoder];
+                id<MTLComputeCommandEncoder> enc = wcb ? [wcb computeCommandEncoder] : nil;
+                if (!wcb || !enc) break;
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:bench_packed_buf offset:0 atIndex:0];
                 [enc setBuffer:bench_ctx_buf offset:0 atIndex:1];
@@ -273,8 +342,16 @@ KernelEvalResult evaluate_metal_kernel(
 
             constexpr int kDispatches = 64;
             id<MTLCommandBuffer> bcb = [queue commandBuffer];
+            if (!bcb) {
+                res.error_message = "Failed to allocate Metal benchmark command buffer";
+                return res;
+            }
             for (int d = 0; d < kDispatches; ++d) {
                 id<MTLComputeCommandEncoder> enc = [bcb computeCommandEncoder];
+                if (!enc) {
+                    res.error_message = "Failed to allocate Metal benchmark compute encoder";
+                    return res;
+                }
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:bench_packed_buf offset:0 atIndex:0];
                 [enc setBuffer:bench_ctx_buf offset:0 atIndex:1];
@@ -285,6 +362,13 @@ KernelEvalResult evaluate_metal_kernel(
             }
             [bcb commit];
             [bcb waitUntilCompleted];
+            if ([bcb status] != MTLCommandBufferStatusCompleted) {
+                res.crashed = true;
+                res.error_message = ([bcb error] && [[bcb error] localizedDescription])
+                                        ? [[[bcb error] localizedDescription] UTF8String]
+                                        : "Metal benchmark command buffer execution faulted";
+                return res;
+            }
 
             double gpu_sec = [bcb GPUEndTime] - [bcb GPUStartTime];
             if (gpu_sec > 0.0) {
@@ -295,7 +379,6 @@ KernelEvalResult evaluate_metal_kernel(
             }
         }
 
-        ::dlclose(handle);
         res.ok = res.sha256_verified;
     }
     return res;

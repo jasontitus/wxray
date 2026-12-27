@@ -19,7 +19,12 @@ def _load_fast_tokenizer(tokenizer_path: str | Path) -> Any:
     cached = _TOKENIZER_CACHE.get(key)
     if cached is not None:
         return cached
-    from tokenizers import Tokenizer
+    try:
+        from tokenizers import Tokenizer
+    except ImportError as exc:
+        raise ValueError(
+            "Fast tokenizer loading requires 'tokenizers'. Install optional extras with: pip install 'wxray[proposals]'"
+        ) from exc
 
     tk = Tokenizer.from_file(key)
     if callable(getattr(tk, "no_truncation", None)):
@@ -345,7 +350,7 @@ def render_group_xray_block(
                 tag = " [EMPIRICAL CEILING]"
             elif r["io_accelerating"]:
                 tag = " [IO+ 1T]"
-            elif net_nt > disk_bw_gbps and float(r["ratio"]) > 1.05:
+            elif r.get("io_accelerating_nt", net_nt > disk_bw_gbps and float(r["ratio"]) > 1.05):
                 tag = f" [IO+ {nt_val}T]"
 
             lines.append(
@@ -458,4 +463,6 @@ def render_xray_digest(
             break
         kept.append(blk)
         running = candidate
+    if estimate_token_count(running, tokenizer_path) > max_tokens:
+        running = truncate_text_to_tokens(running, max_tokens, tokenizer_path)
     return running

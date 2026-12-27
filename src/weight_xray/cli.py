@@ -1,8 +1,10 @@
-"""CLI Entrypoints for weight-xray / wxray (scan, inspect, codecs, sim, verify-kernel, optimize-engine)."""
+"""CLI Entrypoints for weight-xray / wxray (scan, inspect, codecs, sim, verify-kernel, optimize-engine, advise)."""
 
 from __future__ import annotations
 
 import json
+import math
+import sys
 from pathlib import Path
 
 import typer
@@ -20,17 +22,84 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 
+_DEFAULT_CODECS_CSV = (
+    "lz4,lzbitmap,lzfse,huf0,fse,turbopfor,zstd1,zstd3,zstd19"
+    if sys.platform == "darwin"
+    else "lz4,huf0,fse,turbopfor,zstd1,zstd3,zstd19"
+)
+_VALID_PROBES = {f"P{i}" for i in range(1, 9)}
+
 
 def _split_csv(val: str) -> list[str]:
     return [x.strip() for x in val.split(",") if x.strip()]
 
 
+def _validate_format(fmt: str) -> str:
+    f = fmt.strip().lower()
+    if f not in ("xray", "json"):
+        raise typer.BadParameter(f"--format must be 'xray' or 'json', got {fmt!r}")
+    return f
+
+
+def _validate_probes(probes_csv: str) -> set[str]:
+    pset = {p.upper() for p in _split_csv(probes_csv)}
+    if not pset or not pset.issubset(_VALID_PROBES):
+        bad = sorted(pset - _VALID_PROBES)
+        raise typer.BadParameter(f"--probes must be a comma-separated subset of P1..P8 (invalid: {bad or probes_csv!r})")
+    return pset
+
+
+def _validate_disk_bw(val: float) -> float:
+    if not math.isfinite(val) or val <= 0.0:
+        raise typer.BadParameter(f"--disk-bw-gbps must be finite and > 0, got {val!r}")
+    return val
+
+
+def _validate_max_tokens(val: int) -> int:
+    if val < 64:
+        raise typer.BadParameter(f"--max-tokens must be >= 64, got {val}")
+    return val
+
+
+def _validate_threads_int(val: int) -> int:
+    if val < 0:
+        raise typer.BadParameter(f"--threads must be >= 0, got {val}")
+    return val
+
+
+def _validate_threads_csv(val: str) -> int:
+    parts = _split_csv(val)
+    if not parts:
+        raise typer.BadParameter("--threads must specify at least one positive integer")
+    t_vals: list[int] = []
+    for item in parts:
+        try:
+            n = int(item)
+        except ValueError as exc:
+            raise typer.BadParameter(f"--threads entries must be integers, got {item!r}") from exc
+        if n <= 0:
+            raise typer.BadParameter(f"--threads entries must be >= 1, got {n}")
+        t_vals.append(n)
+    return max(t_vals)
+
+
+def _write_file(text: str, output_path: Path) -> None:
+    out = output_path.expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text + ("\n" if not text.endswith("\n") else ""), encoding="utf-8")
+
+
 def _emit_output(text: str, output_path: Path | None) -> None:
     if output_path is not None:
-        out = output_path.expanduser().resolve()
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text + ("\n" if not text.endswith("\n") else ""), encoding="utf-8")
+        _write_file(text, output_path)
     typer.echo(text)
+
+
+def _load_catalog_or_bad_param(checkpoint_path: Path):
+    try:
+        return load_checkpoint_catalog(checkpoint_path)
+    except (FileNotFoundError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command("scan")
@@ -41,20 +110,30 @@ def cmd_scan(
     seed: int = typer.Option(1017, "--seed", help="Deterministic sampling seed"),
     fmt: str = typer.Option("xray", "--format", "-f", help="Output format: xray | json"),
     output: Path | None = typer.Option(None, "--output", "-o", help="Optional file path to save output"),
+    json_output: Path | None = typer.Option(
+        None, "--json-output", help="Optional file path to also save JSON report in the same scan pass"
+    ),
     disk_bw_gbps: float = typer.Option(7.5, "--disk-bw-gbps", help="Reference storage read bandwidth (GB/s)"),
     max_tokens: int = typer.Option(2500, "--max-tokens", help="Token budget for --format xray"),
     threads: int = typer.Option(0, "--threads", help="Worker thread count (0 = auto P-cores)"),
 ) -> None:
     """Global checkpoint byte-budget & ranked compression opportunity digest."""
+    out_fmt = _validate_format(fmt)
+    _validate_disk_bw(disk_bw_gbps)
+    _validate_max_tokens(max_tokens)
+    _validate_threads_int(threads)
+
     run_full = full or (not sample)
-    catalog = load_checkpoint_catalog(checkpoint_path)
+    catalog = _load_catalog_or_bad_param(checkpoint_path)
+
+    base_scan_codecs = ["lz4", "lzbitmap", "huf0", "fse"] if sys.platform == "darwin" else ["lz4", "huf0", "fse"]
+    scan_codecs = [*base_scan_codecs, "zstd19" if run_full else "zstd3"]
 
     scored_results = []
     minor_cutoff = max(65536, catalog.total_bytes // 500)
     for grp in catalog.groups:
         is_minor = (not run_full) and (grp.total_bytes < minor_cutoff) and (len(catalog.groups) > 8)
         probes_set = {"P1", "P2", "P3"} if is_minor else {"P1", "P2", "P3", "P4", "P5", "P6", "P7"}
-        scan_codecs = ["lz4", "lzbitmap", "huf0", "fse", "zstd19"] if run_full else ["lz4", "lzbitmap", "huf0", "fse", "zstd3"]
         probes, diag = analyze_equivalence_group(
             catalog,
             grp,
@@ -76,15 +155,20 @@ def cmd_scan(
     ordered = [(grp, probes, diag) for _, grp, probes, diag in scored_results]
     duplicates = find_duplicate_tensors(catalog)
 
-    if fmt.lower() == "json":
+    if json_output is not None or out_fmt == "json":
         doc = build_json_document(catalog, ordered, mode="full" if run_full else "sample")
         doc["checkpoint"]["duplicate_tensors"] = duplicates
-        _emit_output(render_json_string(doc), output)
-    else:
-        digest = render_xray_digest(
-            catalog, ordered, disk_bw_gbps=disk_bw_gbps, max_tokens=max_tokens, duplicates=duplicates
-        )
-        _emit_output(digest, output)
+        json_str = render_json_string(doc)
+        if json_output is not None:
+            _write_file(json_str, json_output)
+        if out_fmt == "json":
+            _emit_output(json_str, output)
+            return
+
+    digest = render_xray_digest(
+        catalog, ordered, disk_bw_gbps=disk_bw_gbps, max_tokens=max_tokens, duplicates=duplicates
+    )
+    _emit_output(digest, output)
 
 
 @app.command("inspect")
@@ -105,13 +189,17 @@ def cmd_inspect(
     max_tokens: int = typer.Option(2500, "--max-tokens", help="Token budget for --format xray"),
     threads: int = typer.Option(0, "--threads", help="Worker thread count"),
 ) -> None:
-    """Deep statistical probe suite (P1-P6) on specific tensor equivalence groups."""
-    catalog = load_checkpoint_catalog(checkpoint_path)
+    """Deep statistical probe suite (P1-P8) on specific tensor equivalence groups."""
+    out_fmt = _validate_format(fmt)
+    probe_set = _validate_probes(probes)
+    _validate_max_tokens(max_tokens)
+    _validate_threads_int(threads)
+
+    catalog = _load_catalog_or_bad_param(checkpoint_path)
     matched = catalog.match_groups(match)
     if not matched:
         raise typer.BadParameter(f"No tensor groups matched pattern: {match!r}")
 
-    probe_set = {p.upper() for p in _split_csv(probes)}
     results = []
     for grp in matched:
         pr, diag = analyze_equivalence_group(
@@ -126,7 +214,7 @@ def cmd_inspect(
         )
         results.append((grp, pr, diag))
 
-    if fmt.lower() == "json":
+    if out_fmt == "json":
         doc = build_json_document(catalog, results, mode="full" if full else "sample")
         _emit_output(render_json_string(doc), output)
     else:
@@ -141,9 +229,7 @@ def cmd_codecs(
     filters: str = typer.Option(
         "raw,field_split,byte_shuffle,bitshuffle,col_xor", "--filters", help="Comma-separated SIMD pre-filters"
     ),
-    codecs: str = typer.Option(
-        "lz4,lzbitmap,lzfse,huf0,fse,turbopfor,zstd1,zstd3,zstd19", "--codecs", help="Comma-separated codecs"
-    ),
+    codecs: str = typer.Option(_DEFAULT_CODECS_CSV, "--codecs", help="Comma-separated codecs"),
     with_dict: str = typer.Option(
         "none,layer_zdict,consensus_prefix,layer_shared_table", "--with-dict", help="Dictionary modes"
     ),
@@ -156,32 +242,44 @@ def cmd_codecs(
     max_tokens: int = typer.Option(2500, "--max-tokens", help="Token budget for --format xray"),
 ) -> None:
     """Multi-chunk filter x codec empirical matrix & live CPU Net Effective I/O benchmark (P7)."""
-    catalog = load_checkpoint_catalog(checkpoint_path)
+    out_fmt = _validate_format(fmt)
+    _validate_disk_bw(disk_bw_gbps)
+    _validate_max_tokens(max_tokens)
+    mt = _validate_threads_csv(threads)
+
+    chunk_list = _split_csv(chunks)
+    filter_list = _split_csv(filters)
+    codec_list = _split_csv(codecs)
+    dict_list = _split_csv(with_dict)
+    if not chunk_list or not filter_list or not codec_list or not dict_list:
+        raise typer.BadParameter("--chunks, --filters, --codecs, and --with-dict must all be non-empty")
+
+    catalog = _load_catalog_or_bad_param(checkpoint_path)
     matched = catalog.match_groups(match)
     if not matched:
         raise typer.BadParameter(f"No tensor groups matched pattern: {match!r}")
 
-    t_vals = [int(x) for x in _split_csv(threads)]
-    mt = max(t_vals) if t_vals else 4
-
     results = []
-    for grp in matched:
-        pr, diag = analyze_equivalence_group(
-            catalog,
-            grp,
-            enabled_probes={"P1", "P2", "P3", "P7"},
-            full=full,
-            seed=seed,
-            p7_chunks=_split_csv(chunks),
-            p7_filters=_split_csv(filters),
-            p7_codecs=_split_csv(codecs),
-            p7_dicts=_split_csv(with_dict),
-            disk_bw_gbps=disk_bw_gbps,
-            multi_threads=mt,
-        )
-        results.append((grp, pr, diag))
+    try:
+        for grp in matched:
+            pr, diag = analyze_equivalence_group(
+                catalog,
+                grp,
+                enabled_probes={"P1", "P2", "P3", "P7"},
+                full=full,
+                seed=seed,
+                p7_chunks=chunk_list,
+                p7_filters=filter_list,
+                p7_codecs=codec_list,
+                p7_dicts=dict_list,
+                disk_bw_gbps=disk_bw_gbps,
+                multi_threads=mt,
+            )
+            results.append((grp, pr, diag))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
-    if fmt.lower() == "json":
+    if out_fmt == "json":
         doc = build_json_document(catalog, results, mode="full" if full else "sample")
         _emit_output(render_json_string(doc), output)
     else:
@@ -200,20 +298,26 @@ def cmd_sim(
     output: Path | None = typer.Option(None, "--output", "-o", help="Optional file path to save output"),
 ) -> None:
     """Fast composable DSL simulator for exact byte counts, alignment slack & static tail bounds."""
+    out_fmt = _validate_format(fmt)
     resolved_spec = spec or spec_pos
     if resolved_spec is None:
         raise typer.BadParameter("Provide a pipeline spec JSON via `--spec <path>` or positional argument.")
+    if not resolved_spec.expanduser().is_file():
+        raise typer.BadParameter(f"Pipeline spec file does not exist: {resolved_spec}")
 
-    catalog = load_checkpoint_catalog(checkpoint_path)
-    rep = execute_sim_pipeline(
-        catalog,
-        resolved_spec,
-        full=full,
-        seed=seed,
-        verify_sha256=verify_sha256,
-    )
+    catalog = _load_catalog_or_bad_param(checkpoint_path)
+    try:
+        rep = execute_sim_pipeline(
+            catalog,
+            resolved_spec,
+            full=full,
+            seed=seed,
+            verify_sha256=verify_sha256,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
-    if fmt.lower() == "json":
+    if out_fmt == "json":
         _emit_output(json.dumps(rep, indent=2), output)
         if not rep["constraints_passed"]:
             raise typer.Exit(code=1)
@@ -225,6 +329,13 @@ def cmd_sim(
         if (rep["sha256_checked"] and rep["sha256_parity_ok"])
         else ("MISMATCH!" if rep["sha256_checked"] else "SKIPPED")
     )
+    proj_saved = int(rep["projected_full_group_saved_bytes"])
+    pct_saved = float(rep["whole_checkpoint_ram_saved_pct"])
+    if proj_saved >= 0:
+        delta_note = f"(saves {_fmt_bytes(proj_saved)} | -{pct_saved:.2f}% total model RAM)"
+    else:
+        delta_note = f"(expands +{_fmt_bytes(-proj_saved)} | +{-pct_saved:.2f}% total model RAM)"
+
     lines = [
         f"=== WEIGHT-XRAY SIMULATOR: {rep['name']} [{status_tag}] ===",
         f"TARGET: {rep['target_match']} | SCOPE: {rep['scope']} | MODE: {rep['mode']} "
@@ -232,8 +343,7 @@ def cmd_sim(
         f"GROUP SIZE (BEFORE -> AFTER): {_fmt_bytes(int(rep['raw_total_bytes']))} -> {_fmt_bytes(int(rep['compressed_total_bytes']))} "
         f"| RATIO: {rep['compression_ratio']:.3f}x | EFFECTIVE: {rep['effective_bpw']:.4f} bpw",
         f"WHOLE-MODEL RAM (BEFORE -> AFTER): {_fmt_bytes(int(rep['whole_checkpoint_before_bytes']))} -> "
-        f"{_fmt_bytes(int(rep['whole_checkpoint_after_bytes']))} "
-        f"(saves {_fmt_bytes(int(rep['projected_full_group_saved_bytes']))} | -{rep['whole_checkpoint_ram_saved_pct']:.2f}% total model RAM)",
+        f"{_fmt_bytes(int(rep['whole_checkpoint_after_bytes']))} {delta_note}",
         f"BREAKDOWN: primary={rep['primary_stream_bytes']:,} B | shared_ctx={rep['shared_context_bytes']:,} B "
         f"(max/layer={rep['max_actual_shared_bytes_per_layer']:,} B) | headers={rep['metadata_header_bytes']:,} B "
         f"| escapes={rep['escape_sidecar_bytes']:,} B | align_pad={rep['alignment_padding_bytes']:,} B",
@@ -264,21 +374,30 @@ def cmd_verify_kernel(
     fmt: str = typer.Option("xray", "--format", "-f", help="Output format: xray | json"),
 ) -> None:
     """Directly verify & benchmark a locally authored C++/NEON or Metal kernel through all 4 stages."""
+    out_fmt = _validate_format(fmt)
+    if not math.isfinite(target_max_bpw) or target_max_bpw <= 0.0:
+        raise typer.BadParameter(f"--target-max-bpw must be finite and > 0, got {target_max_bpw!r}")
+    if not math.isfinite(min_gbps) or min_gbps < 0.0:
+        raise typer.BadParameter(f"--min-gbps must be finite and >= 0, got {min_gbps!r}")
+
     from weight_xray.optimize.engine import verify_local_kernel
 
-    ev = verify_local_kernel(
-        checkpoint_path=checkpoint_path,
-        tensor_group=match,
-        cpp_path=cpp,
-        metal_path=metal,
-        metal_kernel_name=metal_fn,
-        use_shared_col_mode=shared_col_mode,
-        target_max_bpw=target_max_bpw,
-        min_unpack_gbps=min_gbps,
-        output_dir=output,
-    )
+    try:
+        ev = verify_local_kernel(
+            checkpoint_path=checkpoint_path,
+            tensor_group=match,
+            cpp_path=cpp,
+            metal_path=metal,
+            metal_kernel_name=metal_fn,
+            use_shared_col_mode=shared_col_mode,
+            target_max_bpw=target_max_bpw,
+            min_unpack_gbps=min_gbps,
+            output_dir=output,
+        )
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
-    if fmt.lower() == "json":
+    if out_fmt == "json":
         typer.echo(json.dumps(ev, indent=2))
     else:
         sha_ok = bool(ev.get("stage4_full_sha256_ok"))
@@ -312,7 +431,8 @@ def cmd_verify_kernel(
                 lines.append(f"FEEDBACK: {ev.get('feedback', '')}")
         else:
             lines.append(f"FAILURE ({ev.get('failed_stage', 'unknown')}): {ev.get('feedback', '')}")
-        lines.append(f"ARTIFACTS: {ev.get('work_dir')}")
+        if ev.get("work_dir"):
+            lines.append(f"ARTIFACTS: {ev.get('work_dir')}")
         typer.echo("\n".join(lines))
 
     if not ev.get("stage4_full_sha256_ok"):
@@ -335,16 +455,23 @@ def cmd_optimize_engine(
     ),
 ) -> None:
     """Closed-loop LLM codec + Metal/NEON unpack kernel synthesis engine (*-xray parity)."""
+    if max_rounds < 1:
+        raise typer.BadParameter(f"--max-rounds must be >= 1, got {max_rounds}")
+
     from weight_xray.optimize.engine import run_optimize_engine
 
-    summary = run_optimize_engine(
-        manifest_path=manifest_path,
-        output_dir=output,
-        max_rounds=max_rounds,
-        dry_run_reference=dry_run_reference,
-        local_cpp_path=cpp,
-        local_metal_path=metal,
-    )
+    try:
+        summary = run_optimize_engine(
+            manifest_path=manifest_path,
+            output_dir=output,
+            max_rounds=max_rounds,
+            dry_run_reference=dry_run_reference,
+            local_cpp_path=cpp,
+            local_metal_path=metal,
+        )
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
     typer.echo(json.dumps(summary, indent=2))
     if not summary.get("any_objective_met", False) and summary.get("verified_candidates", 0) == 0:
         raise typer.Exit(code=1)
@@ -375,26 +502,36 @@ def cmd_advise(
     threads: int = typer.Option(0, "--threads", help="Worker thread count (0 = auto P-cores)"),
 ) -> None:
     """High-compression quantization suitability (STQ/GSQ/AWQ/SVDQuant) & RCO target-RAM budget planner."""
-    import math
-
-    from weight_xray.advisor import render_advisor_xray, run_checkpoint_advisor
-
+    out_fmt = _validate_format(fmt)
+    _validate_threads_int(threads)
+    if max_units < 1:
+        raise typer.BadParameter(f"--max-units must be >= 1, got {max_units}")
     if target_ram_gb is not None and (not math.isfinite(target_ram_gb) or target_ram_gb <= 0.0):
         raise typer.BadParameter(f"--target-ram-gb must be finite and > 0, got {target_ram_gb!r}")
     if not math.isfinite(kv_reserve_gb) or kv_reserve_gb < 0.0:
         raise typer.BadParameter(f"--kv-reserve-gb must be finite and >= 0, got {kv_reserve_gb!r}")
+    if target_ram_gb is not None and kv_reserve_gb >= target_ram_gb:
+        raise typer.BadParameter(
+            f"--kv-reserve-gb ({kv_reserve_gb!r}) must be strictly less than --target-ram-gb ({target_ram_gb!r})"
+        )
 
-    catalog = load_checkpoint_catalog(checkpoint_path)
-    rep = run_checkpoint_advisor(
-        catalog,
-        target_ram_gb=target_ram_gb,
-        kv_reserve_gb=kv_reserve_gb,
-        full=full,
-        seed=seed,
-        num_threads=threads,
-        allow_entropy_coding=allow_entropy_coding,
-    )
-    if fmt.lower() == "json":
+    from weight_xray.advisor import render_advisor_xray, run_checkpoint_advisor
+
+    catalog = _load_catalog_or_bad_param(checkpoint_path)
+    try:
+        rep = run_checkpoint_advisor(
+            catalog,
+            target_ram_gb=target_ram_gb,
+            kv_reserve_gb=kv_reserve_gb,
+            full=full,
+            seed=seed,
+            num_threads=threads,
+            allow_entropy_coding=allow_entropy_coding,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    if out_fmt == "json":
         _emit_output(render_json_string(rep), output)
     else:
         _emit_output(render_advisor_xray(rep, max_units=max_units), output)

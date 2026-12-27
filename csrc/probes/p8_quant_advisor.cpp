@@ -81,7 +81,7 @@ inline float fp8_e5m2_to_fp32(uint8_t v) {
 
 bool is_fp_dtype(LogicalDType dt) {
     return dt == LogicalDType::BF16 || dt == LogicalDType::FP16 || dt == LogicalDType::FP32 ||
-           dt == LogicalDType::FP8_E4M3 || dt == LogicalDType::FP8_E5M2;
+           dt == LogicalDType::FP64 || dt == LogicalDType::FP8_E4M3 || dt == LogicalDType::FP8_E5M2;
 }
 
 // Decode a 2D sample within an element budget of max_rows * max_cols.
@@ -109,10 +109,10 @@ void decode_f32_sample(
 
     // Preserve a short final quantization group instead of discarding its columns.
     const size_t tail = full_cols % 64;
-    const size_t groups = std::min(full_cols / 64, (max_cols - tail) / 64);
-    cols_out = groups * 64 + tail;
+    const size_t groups = (max_cols >= tail) ? std::min(full_cols / 64, (max_cols - tail) / 64) : 0;
+    cols_out = std::max<size_t>(1, std::min(full_cols, groups * 64 + tail));
     // Spend the same element budget on more rows for narrow, frequency-ordered embeddings.
-    rows_out = std::min(full_rows, std::min<size_t>(4096, max_rows * max_cols / cols_out));
+    rows_out = std::max<size_t>(1, std::min(full_rows, std::min<size_t>(4096, max_rows * max_cols / cols_out)));
     auto view = MmapArena::instance().acquire(td.shard_path, td.byte_offset, td.byte_length, false);
     const uint8_t* ptr = view.data();
 
@@ -122,7 +122,9 @@ void decode_f32_sample(
         size_t source = stratified_index(group, groups, full_cols / 64);
         std::iota(columns.begin() + group * 64, columns.begin() + (group + 1) * 64, source * 64);
     }
-    std::iota(columns.begin() + groups * 64, columns.end(), full_cols - tail);
+    if (cols_out > groups * 64) {
+        std::iota(columns.begin() + groups * 64, columns.end(), full_cols - (cols_out - groups * 64));
+    }
     out_mat.resize(rows_out * cols_out, 0.0f);
     non_finite_cnt = 0;
 
@@ -141,6 +143,15 @@ void decode_f32_sample(
                 v = fp16_to_fp32(u16);
             } else if (td.dtype == LogicalDType::FP32) {
                 std::memcpy(&v, rp + 4 * c, 4);
+            } else if (td.dtype == LogicalDType::FP64) {
+                double dv = 0.0;
+                std::memcpy(&dv, rp + 8 * c, 8);
+                if (!std::isfinite(dv)) {
+                    non_finite_cnt++;
+                    dst[j] = 0.0f;
+                    continue;
+                }
+                v = static_cast<float>(dv);
             } else if (td.dtype == LogicalDType::FP8_E4M3) {
                 v = fp8_e4m3_to_fp32(rp[c]);
             } else if (td.dtype == LogicalDType::FP8_E5M2) {
@@ -226,7 +237,10 @@ double eval_rtn_group64_sqnr_db(
     double sig_sq = 0.0;
     double err_sq = 0.0;
     float scaled[64];
-    if (indices) indices->assign(rows * cols, 0);
+    // Pre-fill zero blocks with the modal center code `(1 << (bits - 1)) - 1` (same code 0.0f maps to in active blocks)
+    // rather than code 0 (extreme negative `-qmax`), preventing artificial bimodal entropy inflation on sparse tensors.
+    uint8_t zero_center_code = static_cast<uint8_t>((1U << (bits - 1)) - 1U);
+    if (indices) indices->assign(rows * cols, zero_center_code);
 
     for (size_t r = 0; r < rows; ++r) {
         const float* rp = mat + r * cols;
@@ -400,9 +414,23 @@ void eval_randomized_svd32(
         return;
     }
 
-    // Spread the sketch over the entire sample, including non-integral strides.
+    // Preserve whole 64-column quantization groups when subsampling wide matrices so group-64 GSQ on B_f32
+    // and res_f32 evaluates physical 64-column blocks rather than strided columns across unrelated groups.
     std::vector<size_t> column_indices(n);
-    for (size_t c = 0; c < n; ++c) column_indices[c] = stratified_index(c, n, sample_cols);
+    if (sample_cols > n && n >= 64) {
+        size_t tail = n % 64;
+        size_t n_grp = n / 64;
+        size_t src_grps = sample_cols / 64;
+        for (size_t g = 0; g < n_grp; ++g) {
+            size_t sg = stratified_index(g, n_grp, src_grps);
+            std::iota(column_indices.begin() + g * 64, column_indices.begin() + (g + 1) * 64, sg * 64);
+        }
+        if (tail > 0) {
+            std::iota(column_indices.begin() + n_grp * 64, column_indices.end(), sample_cols - tail);
+        }
+    } else {
+        for (size_t c = 0; c < n; ++c) column_indices[c] = stratified_index(c, n, sample_cols);
+    }
     std::vector<double> B(m * n, 0.0);
     std::vector<float> B_f32(m * n, 0.0f);
     double frob_sq = 0.0;
@@ -649,7 +677,8 @@ void eval_randomized_svd32(
     sqnr2_svd32_gsq_db_out = std::clamp(full_sample_gsq2_db + svd_gain_db, -20.0, 99.0);
 }
 
-constexpr int kRtnWidths[] = {2, 3, 4, 5, 6, 8};
+constexpr size_t kNumRtnWidths = 6;
+constexpr int kRtnWidths[kNumRtnWidths] = {2, 3, 4, 5, 6, 8};
 
 struct RtnMeasurement {
     double sqnr = 99.0;
@@ -659,9 +688,10 @@ struct RtnMeasurement {
 };
 
 struct PerTensorP8Obs {
-    std::array<RtnMeasurement, 9> rtn{};
+    std::array<RtnMeasurement, kNumRtnWidths> rtn{};
     double sqnr4_rotated = 99.0;
     uint64_t elems = 0;
+    uint64_t full_elems = 0;
     uint64_t non_finite = 0;
     bool has_signal = false;
     bool below_threshold = false;
@@ -709,6 +739,7 @@ P8QuantAdvisorResult run_probe_p8(
     parallel_for(tensors.size(), num_threads, [&](size_t idx, size_t) {
         const auto& td = tensors[idx];
         auto& o = obs[idx];
+        o.full_elems = logical_element_count(td.byte_length, td.dtype);
 
         std::vector<float> mat;
         size_t rows = 0, cols = 0;
@@ -827,8 +858,9 @@ P8QuantAdvisorResult run_probe_p8(
 
         // Empirical SQNRs across bit-widths & families (identical row-aligned coverage across all methods!)
         std::vector<uint8_t> indices;
-        for (int bits : kRtnWidths) {
-            auto& rate = o.rtn[bits];
+        for (size_t wi = 0; wi < kNumRtnWidths; ++wi) {
+            int bits = kRtnWidths[wi];
+            auto& rate = o.rtn[wi];
             rate.sqnr = eval_rtn_group64_sqnr_db(mat.data(), rows, cols, bits, nullptr, &indices);
             rate.channel_scaled = awq_scales.empty() ? rate.sqnr :
                 eval_rtn_group64_sqnr_db(mat.data(), rows, cols, bits, awq_scales.data());
@@ -841,19 +873,19 @@ P8QuantAdvisorResult run_probe_p8(
             }
             rate.fse_bytes = measured_fse_bytes(indices);
         }
-        o.sqnr2_rtn = o.rtn[2].sqnr;
-        o.sqnr2_awq = o.rtn[2].channel_scaled;
+        o.sqnr2_rtn = o.rtn[0].sqnr;
+        o.sqnr2_awq = o.rtn[0].channel_scaled;
         o.sqnr2_gsq = eval_nonuniform_gsq_group64_sqnr_db(mat.data(), rows, cols, 2);
         o.sqnr2_stq = wht.empty() ? o.sqnr2_gsq : eval_nonuniform_gsq_group64_sqnr_db(wht.data(), rows, cols, 2);
 
-        o.sqnr3_rtn = o.rtn[3].sqnr;
+        o.sqnr3_rtn = o.rtn[1].sqnr;
         o.sqnr3_gsq = eval_nonuniform_gsq_group64_sqnr_db(mat.data(), rows, cols, 3);
         o.sqnr3_stq = wht.empty() ? o.sqnr3_gsq : eval_nonuniform_gsq_group64_sqnr_db(wht.data(), rows, cols, 3);
 
-        o.sqnr4_rtn = o.rtn[4].sqnr;
+        o.sqnr4_rtn = o.rtn[2].sqnr;
         o.sqnr4_gsq = eval_nonuniform_gsq_group64_sqnr_db(mat.data(), rows, cols, 4);
 
-        o.sqnr4_rotated = eval_nonuniform_gsq_group64_sqnr_db(wht.data(), rows, cols, 4);
+        o.sqnr4_rotated = wht.empty() ? o.sqnr4_gsq : eval_nonuniform_gsq_group64_sqnr_db(wht.data(), rows, cols, 4);
 
         size_t full_r = td.rows > 0 ? static_cast<size_t>(td.rows) : rows;
         size_t full_c = td.cols > 0 ? static_cast<size_t>(td.cols) : cols;
@@ -862,15 +894,17 @@ P8QuantAdvisorResult run_probe_p8(
             o.stable_rank, o.top32_pct, o.sqnr2_svd32);
     });
 
-    bool below_threshold = false;
+    bool any_below_threshold = false;
+    size_t signal_tensor_count = 0;
     for (const auto& o : obs) {
         if (o.elems == 0) continue;
         out.evaluated_tensors++;
         out.evaluated_elements += o.elems;
         out.non_finite_count += o.non_finite;
-        below_threshold |= o.below_threshold;
+        any_below_threshold |= o.below_threshold;
+        if (o.has_signal) signal_tensor_count++;
     }
-    if (out.non_finite_count || below_threshold) {
+    if (out.non_finite_count || (signal_tensor_count == 0 && any_below_threshold)) {
         out.recommended_method = "Lossless only";
         out.rationale = out.non_finite_count
             ? "Non-finite weights detected. Inspect the checkpoint before quantization."
@@ -878,75 +912,90 @@ P8QuantAdvisorResult run_probe_p8(
         return out;
     }
 
-    double signal_cnt = 0.0;
-    double signal_elements = 0.0;
+    auto db_to_nmse = [](double db) -> double {
+        return (db >= 98.999) ? 0.0 : std::pow(10.0, -db / 10.0);
+    };
+    auto nmse_to_db = [](double nmse) -> double {
+        return (nmse <= 1e-12) ? 99.0 : std::clamp(-10.0 * std::log10(nmse), -20.0, 99.0);
+    };
+
+    double signal_full_weight = 0.0;
+    double signal_sampled_elems = 0.0;
+    std::array<double, kNumRtnWidths> rtn_nmse_acc{};
+    std::array<double, kNumRtnWidths> awq_nmse_acc{};
+    double nmse4_rot = 0.0;
+    double nmse2_rtn = 0.0, nmse2_awq = 0.0, nmse2_gsq = 0.0, nmse2_stq = 0.0, nmse2_svd32 = 0.0;
+    double nmse3_rtn = 0.0, nmse3_gsq = 0.0, nmse3_stq = 0.0;
+    double nmse4_rtn = 0.0, nmse4_gsq = 0.0;
+
     for (const auto& o : obs) {
         if (!o.has_signal) continue;
-        signal_cnt += 1.0;
-        signal_elements += o.elems;
-        for (int bits : kRtnWidths) {
-            auto key = std::to_string(bits);
-            out.rtn_sqnr_db[key] += o.rtn[bits].sqnr;
-            out.channel_scaled_sqnr_db[key] += o.rtn[bits].channel_scaled;
-            out.rtn_index_h0_bpw[key] += o.rtn[bits].entropy * o.elems;
-            out.rtn_fse_index_bpw[key] += 8.0 * o.rtn[bits].fse_bytes;
+        double w_full = static_cast<double>(std::max<uint64_t>(o.elems, o.full_elems));
+        signal_full_weight += w_full;
+        signal_sampled_elems += static_cast<double>(o.elems);
+        for (size_t wi = 0; wi < kNumRtnWidths; ++wi) {
+            auto key = std::to_string(kRtnWidths[wi]);
+            rtn_nmse_acc[wi] += w_full * db_to_nmse(o.rtn[wi].sqnr);
+            awq_nmse_acc[wi] += w_full * db_to_nmse(o.rtn[wi].channel_scaled);
+            out.rtn_index_h0_bpw[key] += o.rtn[wi].entropy * static_cast<double>(o.elems);
+            out.rtn_fse_index_bpw[key] += 8.0 * static_cast<double>(o.rtn[wi].fse_bytes);
         }
-        out.sqnr4_rotated_db += o.sqnr4_rotated;
-        out.rms_mean += o.rms;
-        out.mu_raw_mean += o.mu_raw;
+        nmse4_rot += w_full * db_to_nmse(o.sqnr4_rotated);
+        out.rms_mean += w_full * o.rms;
+        out.mu_raw_mean += w_full * o.mu_raw;
         out.mu_raw_max = std::max(out.mu_raw_max, o.mu_raw);
-        out.mu_wht64_mean += o.mu_wht64;
+        out.mu_wht64_mean += w_full * o.mu_wht64;
         out.mu_wht64_max = std::max(out.mu_wht64_max, o.mu_wht64);
-        out.kurtosis_raw_mean += o.kurt_raw;
+        out.kurtosis_raw_mean += w_full * o.kurt_raw;
         out.kurtosis_raw_max = std::max(out.kurtosis_raw_max, o.kurt_raw);
-        out.kurtosis_wht64_mean += o.kurt_wht64;
-        out.col_norm_cv += o.col_cv;
-        out.row_norm_cv += o.row_cv;
+        out.kurtosis_wht64_mean += w_full * o.kurt_wht64;
+        out.col_norm_cv += w_full * o.col_cv;
+        out.row_norm_cv += w_full * o.row_cv;
         out.col_max_over_median = std::max(out.col_max_over_median, o.col_max_med);
         out.row_max_over_median = std::max(out.row_max_over_median, o.row_max_med);
-        out.stable_rank += o.stable_rank;
-        out.svd_top32_energy_pct += o.top32_pct;
-        out.sqnr2_rtn_db += o.sqnr2_rtn;
-        out.sqnr2_awq_db += o.sqnr2_awq;
-        out.sqnr2_gsq_db += o.sqnr2_gsq;
-        out.sqnr2_stq_db += o.sqnr2_stq;
-        out.sqnr2_svd32_db += o.sqnr2_svd32;
-        out.sqnr3_rtn_db += o.sqnr3_rtn;
-        out.sqnr3_gsq_db += o.sqnr3_gsq;
-        out.sqnr3_stq_db += o.sqnr3_stq;
-        out.sqnr4_rtn_db += o.sqnr4_rtn;
-        out.sqnr4_gsq_db += o.sqnr4_gsq;
+        out.stable_rank += w_full * o.stable_rank;
+        out.svd_top32_energy_pct += w_full * o.top32_pct;
+        nmse2_rtn += w_full * db_to_nmse(o.sqnr2_rtn);
+        nmse2_awq += w_full * db_to_nmse(o.sqnr2_awq);
+        nmse2_gsq += w_full * db_to_nmse(o.sqnr2_gsq);
+        nmse2_stq += w_full * db_to_nmse(o.sqnr2_stq);
+        nmse2_svd32 += w_full * db_to_nmse(o.sqnr2_svd32);
+        nmse3_rtn += w_full * db_to_nmse(o.sqnr3_rtn);
+        nmse3_gsq += w_full * db_to_nmse(o.sqnr3_gsq);
+        nmse3_stq += w_full * db_to_nmse(o.sqnr3_stq);
+        nmse4_rtn += w_full * db_to_nmse(o.sqnr4_rtn);
+        nmse4_gsq += w_full * db_to_nmse(o.sqnr4_gsq);
     }
 
-    if (signal_cnt > 0.0) {
-        double inv = 1.0 / signal_cnt;
-        for (int bits : kRtnWidths) {
-            auto key = std::to_string(bits);
-            out.rtn_sqnr_db[key] *= inv;
-            out.channel_scaled_sqnr_db[key] *= inv;
-            out.rtn_index_h0_bpw[key] /= signal_elements;
-            out.rtn_fse_index_bpw[key] /= signal_elements;
+    if (signal_full_weight > 0.0 && signal_sampled_elems > 0.0) {
+        double inv_w = 1.0 / signal_full_weight;
+        for (size_t wi = 0; wi < kNumRtnWidths; ++wi) {
+            auto key = std::to_string(kRtnWidths[wi]);
+            out.rtn_sqnr_db[key] = nmse_to_db(rtn_nmse_acc[wi] * inv_w);
+            out.channel_scaled_sqnr_db[key] = nmse_to_db(awq_nmse_acc[wi] * inv_w);
+            out.rtn_index_h0_bpw[key] /= signal_sampled_elems;
+            out.rtn_fse_index_bpw[key] /= signal_sampled_elems;
         }
-        out.sqnr4_rotated_db *= inv;
-        out.rms_mean *= inv;
-        out.mu_raw_mean *= inv;
-        out.mu_wht64_mean *= inv;
-        out.kurtosis_raw_mean *= inv;
-        out.kurtosis_wht64_mean *= inv;
-        out.col_norm_cv *= inv;
-        out.row_norm_cv *= inv;
-        out.stable_rank *= inv;
-        out.svd_top32_energy_pct *= inv;
-        out.sqnr2_rtn_db *= inv;
-        out.sqnr2_awq_db *= inv;
-        out.sqnr2_gsq_db *= inv;
-        out.sqnr2_stq_db *= inv;
-        out.sqnr2_svd32_db *= inv;
-        out.sqnr3_rtn_db *= inv;
-        out.sqnr3_gsq_db *= inv;
-        out.sqnr3_stq_db *= inv;
-        out.sqnr4_rtn_db *= inv;
-        out.sqnr4_gsq_db *= inv;
+        out.sqnr4_rotated_db = nmse_to_db(nmse4_rot * inv_w);
+        out.rms_mean *= inv_w;
+        out.mu_raw_mean *= inv_w;
+        out.mu_wht64_mean *= inv_w;
+        out.kurtosis_raw_mean *= inv_w;
+        out.kurtosis_wht64_mean *= inv_w;
+        out.col_norm_cv *= inv_w;
+        out.row_norm_cv *= inv_w;
+        out.stable_rank *= inv_w;
+        out.svd_top32_energy_pct *= inv_w;
+        out.sqnr2_rtn_db = nmse_to_db(nmse2_rtn * inv_w);
+        out.sqnr2_awq_db = nmse_to_db(nmse2_awq * inv_w);
+        out.sqnr2_gsq_db = nmse_to_db(nmse2_gsq * inv_w);
+        out.sqnr2_stq_db = nmse_to_db(nmse2_stq * inv_w);
+        out.sqnr2_svd32_db = nmse_to_db(nmse2_svd32 * inv_w);
+        out.sqnr3_rtn_db = nmse_to_db(nmse3_rtn * inv_w);
+        out.sqnr3_gsq_db = nmse_to_db(nmse3_gsq * inv_w);
+        out.sqnr3_stq_db = nmse_to_db(nmse3_stq * inv_w);
+        out.sqnr4_rtn_db = nmse_to_db(nmse4_rtn * inv_w);
+        out.sqnr4_gsq_db = nmse_to_db(nmse4_gsq * inv_w);
         out.hadamard_incoherence_gain =
             (out.mu_wht64_mean > 1e-6) ? (out.mu_raw_mean / out.mu_wht64_mean) : 1.0;
     } else {

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <stdexcept>
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -84,15 +85,15 @@ void histogram_nibbles_fast(const uint8_t* data, size_t byte_len, uint64_t out_h
 }
 
 void histogram_u16_fast(const uint8_t* data, size_t byte_len, std::vector<uint64_t>& out_hist) {
-    out_hist.assign(65536, 0);
+    std::fill(out_hist.begin(), out_hist.end(), 0);
     size_t n = byte_len / 2;
-    const auto* ptr = reinterpret_cast<const uint16_t*>(data);
     for (size_t i = 0; i < n; ++i) {
-        out_hist[ptr[i]]++;
+        uint16_t v = static_cast<uint16_t>(data[2 * i]) | (static_cast<uint16_t>(data[2 * i + 1]) << 8);
+        out_hist[v]++;
     }
 }
 
-// Measures 32-lane SIMD bitmask LUT escape statistics using ARM64 NEON for 8-bit streams.
+// Measures 32-lane SIMD bitmask LUT escape statistics using ARM64 NEON (or portable fallback) for 8-bit streams.
 void simd32_escape_stats_u8(
     const uint8_t* data,
     size_t len,
@@ -104,7 +105,6 @@ void simd32_escape_stats_u8(
     out_warps_with_escape = 0;
     if (len < 32 || k == 0) return;
 
-    // Build 256-byte membership indicator table (0 = in top-K, 1 = escape)
     uint8_t is_esc[256];
     std::memset(is_esc, 1, sizeof(is_esc));
     for (size_t i = 0; i < k; ++i) {
@@ -147,9 +147,10 @@ void simd32_escape_stats_u8(
     }
 }
 
-struct PerTensorAccum {
-    std::string name;
+// Lightweight per-tensor scalar summary (~160 B/tensor; safe on 100k+ tensor MoE checkpoints).
+struct PerTensorScalarSummary {
     uint64_t num_elems = 0;
+    uint64_t full_elems = 0;
     uint64_t byte_len = 0;
     bool unaligned_16k = false;
     uint32_t active_codes = 0;
@@ -157,58 +158,69 @@ struct PerTensorAccum {
     std::array<uint64_t, 7> oob_escapes{};     // K = 2, 4, 8, 16, 32, 64, 128
     std::array<uint64_t, 7> inband_escapes{};  // K = 1, 3, 7, 15, 31, 63, 127
     uint64_t tile_elems = 0;
-    uint64_t fp32_neg_zero = 0, fp32_nan = 0, fp32_subnormal = 0;
+    uint64_t fp_neg_zero = 0, fp_nan = 0, fp_subnormal = 0;
     uint64_t tile128_oob2_esc = 0;
     uint64_t tile1024_oob2_esc = 0;
     uint64_t simd32_warps_k4 = 0;
     uint64_t simd32_esc_warps_k4 = 0;
-    std::vector<uint64_t> hist;
+    std::array<uint64_t, 2> exp_escapes{};
+};
+
+// Heavy histogram buffers allocated ONCE per worker thread (O(num_threads), never O(num_tensors)).
+struct P123WorkerAccum {
+    std::vector<uint64_t> global_hist;
+    std::vector<uint64_t> scratch_hist;
     std::array<uint64_t, 16> zero_runs{};
     std::array<uint64_t, 16> one_runs{};
     std::array<uint64_t, 16> zero_ones_sum{};
     std::array<uint64_t, 16> one_ones_sum{};
-    std::array<uint64_t, 256> byte_hi_hist{};
-    std::array<uint64_t, 256> byte_lo_hist{};
-    std::array<uint64_t, 256> low0{}, low1{};
-    std::array<uint64_t, 2> exp_escapes{};
+    std::array<std::array<uint64_t, 256>, 8> byte_planes{};
 };
 
 void compute_bitplane_runs_sample(
     const uint8_t* data,
     size_t byte_len,
+    size_t slab_bytes,
     uint32_t bit_width,
-    PerTensorAccum& acc) {
-    // The caller supplies a bounded sample of contiguous runs.
+    P123WorkerAccum& wacc) {
     size_t max_elems = 65536;
+    if (slab_bytes == 0) slab_bytes = byte_len;
+
+    auto flush_run = [&](uint32_t b, uint8_t prev, uint64_t cur_len) {
+        if (cur_len == 0) return;
+        if (prev == 0) {
+            wacc.zero_runs[b]++;
+            wacc.zero_ones_sum[b] += cur_len;
+        } else {
+            wacc.one_runs[b]++;
+            wacc.one_ones_sum[b] += cur_len;
+        }
+    };
+
     if (bit_width == 8) {
         size_t n = std::min(byte_len, max_elems);
         if (n == 0) return;
         for (uint32_t b = 0; b < 8; ++b) {
-            uint8_t prev = (data[0] >> b) & 1;
-            uint64_t cur_len = 1;
-            for (size_t i = 1; i < n; ++i) {
-                uint8_t bit = (data[i] >> b) & 1;
-                if (bit == prev) {
+            uint8_t prev = 0;
+            uint64_t cur_len = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (i > 0 && (i % slab_bytes) == 0) {
+                    flush_run(b, prev, cur_len);
+                    cur_len = 0;
+                }
+                uint8_t bit = (data[i] >> b) & 1U;
+                if (cur_len == 0) {
+                    prev = bit;
+                    cur_len = 1;
+                } else if (bit == prev) {
                     cur_len++;
                 } else {
-                    if (prev == 0) {
-                        acc.zero_runs[b]++;
-                        acc.zero_ones_sum[b] += cur_len;
-                    } else {
-                        acc.one_runs[b]++;
-                        acc.one_ones_sum[b] += cur_len;
-                    }
+                    flush_run(b, prev, cur_len);
                     prev = bit;
                     cur_len = 1;
                 }
             }
-            if (prev == 0) {
-                acc.zero_runs[b]++;
-                acc.zero_ones_sum[b] += cur_len;
-            } else {
-                acc.one_runs[b]++;
-                acc.one_ones_sum[b] += cur_len;
-            }
+            flush_run(b, prev, cur_len);
         }
     } else if (bit_width == 2) {
         size_t n_bytes = std::min(byte_len, max_elems / 4);
@@ -217,6 +229,10 @@ void compute_bitplane_runs_sample(
             uint8_t prev = 0;
             uint64_t cur_len = 0;
             for (size_t i = 0; i < n_bytes; ++i) {
+                if (i > 0 && (i % slab_bytes) == 0) {
+                    flush_run(b, prev, cur_len);
+                    cur_len = 0;
+                }
                 uint8_t v = data[i];
                 uint8_t lanes[4] = {
                     static_cast<uint8_t>((v >> b) & 1U),
@@ -231,37 +247,27 @@ void compute_bitplane_runs_sample(
                     } else if (bit == prev) {
                         cur_len++;
                     } else {
-                        if (prev == 0) {
-                            acc.zero_runs[b]++;
-                            acc.zero_ones_sum[b] += cur_len;
-                        } else {
-                            acc.one_runs[b]++;
-                            acc.one_ones_sum[b] += cur_len;
-                        }
+                        flush_run(b, prev, cur_len);
                         prev = bit;
                         cur_len = 1;
                     }
                 }
             }
-            if (cur_len > 0) {
-                if (prev == 0) {
-                    acc.zero_runs[b]++;
-                    acc.zero_ones_sum[b] += cur_len;
-                } else {
-                    acc.one_runs[b]++;
-                    acc.one_ones_sum[b] += cur_len;
-                }
-            }
+            flush_run(b, prev, cur_len);
         }
     } else if (bit_width == 4) {
         size_t n_bytes = std::min(byte_len, max_elems / 2);
         if (n_bytes == 0) return;
         for (uint32_t b = 0; b < 4; ++b) {
-            uint8_t prev = (data[0] >> b) & 1;
+            uint8_t prev = 0;
             uint64_t cur_len = 0;
             for (size_t i = 0; i < n_bytes; ++i) {
-                uint8_t lo = (data[i] >> b) & 1;
-                uint8_t hi = (data[i] >> (b + 4)) & 1;
+                if (i > 0 && (i % slab_bytes) == 0) {
+                    flush_run(b, prev, cur_len);
+                    cur_len = 0;
+                }
+                uint8_t lo = (data[i] >> b) & 1U;
+                uint8_t hi = (data[i] >> (b + 4)) & 1U;
                 for (uint8_t bit : {lo, hi}) {
                     if (cur_len == 0) {
                         prev = bit;
@@ -269,58 +275,40 @@ void compute_bitplane_runs_sample(
                     } else if (bit == prev) {
                         cur_len++;
                     } else {
-                        if (prev == 0) {
-                            acc.zero_runs[b]++;
-                            acc.zero_ones_sum[b] += cur_len;
-                        } else {
-                            acc.one_runs[b]++;
-                            acc.one_ones_sum[b] += cur_len;
-                        }
+                        flush_run(b, prev, cur_len);
                         prev = bit;
                         cur_len = 1;
                     }
                 }
             }
-            if (cur_len > 0) {
-                if (prev == 0) {
-                    acc.zero_runs[b]++;
-                    acc.zero_ones_sum[b] += cur_len;
-                } else {
-                    acc.one_runs[b]++;
-                    acc.one_ones_sum[b] += cur_len;
-                }
-            }
+            flush_run(b, prev, cur_len);
         }
     } else if (bit_width == 16) {
         size_t n = std::min(byte_len / 2, max_elems);
         if (n == 0) return;
-        const auto* ptr = reinterpret_cast<const uint16_t*>(data);
+        size_t slab_elems = std::max<size_t>(1, slab_bytes / 2);
         for (uint32_t b = 0; b < 16; ++b) {
-            uint16_t prev = (ptr[0] >> b) & 1;
-            uint64_t cur_len = 1;
-            for (size_t i = 1; i < n; ++i) {
-                uint16_t bit = (ptr[i] >> b) & 1;
-                if (bit == prev) {
+            uint8_t prev = 0;
+            uint64_t cur_len = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (i > 0 && (i % slab_elems) == 0) {
+                    flush_run(b, prev, cur_len);
+                    cur_len = 0;
+                }
+                uint16_t word = static_cast<uint16_t>(data[2 * i]) | (static_cast<uint16_t>(data[2 * i + 1]) << 8);
+                uint8_t bit = static_cast<uint8_t>((word >> b) & 1U);
+                if (cur_len == 0) {
+                    prev = bit;
+                    cur_len = 1;
+                } else if (bit == prev) {
                     cur_len++;
                 } else {
-                    if (prev == 0) {
-                        acc.zero_runs[b]++;
-                        acc.zero_ones_sum[b] += cur_len;
-                    } else {
-                        acc.one_runs[b]++;
-                        acc.one_ones_sum[b] += cur_len;
-                    }
+                    flush_run(b, prev, cur_len);
                     prev = bit;
                     cur_len = 1;
                 }
             }
-            if (prev == 0) {
-                acc.zero_runs[b]++;
-                acc.zero_ones_sum[b] += cur_len;
-            } else {
-                acc.one_runs[b]++;
-                acc.one_ones_sum[b] += cur_len;
-            }
+            flush_run(b, prev, cur_len);
         }
     }
 }
@@ -332,7 +320,6 @@ uint64_t tiled_oob2_escapes_u8(const uint8_t* data, size_t len, size_t tile_size
         size_t chunk = std::min(tile_size, len - off);
         std::memset(counts, 0, sizeof(counts));
         for (size_t i = 0; i < chunk; ++i) counts[data[off + i]]++;
-        // Find top-4 sums without full sort
         uint32_t top4[4] = {0, 0, 0, 0};
         for (size_t b = 0; b < 256; ++b) {
             uint32_t c = counts[b];
@@ -360,21 +347,33 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
 
     LogicalDType dt = tensors[0].dtype;
     uint32_t W = logical_bit_width(dt);
-    // Cap exact histogram symbol space at 16 bits (for 32-bit floats, analyze high 16 BF16 bits)
+    // Cap exact histogram symbol space at 16 bits (for 32/64-bit types, analyze high 16 bits + all byte planes)
     uint32_t eff_W = std::min<uint32_t>(W, 16);
     size_t n_bins = 1ULL << eff_W;
 
-    std::vector<PerTensorAccum> accs(tensors.size());
+    size_t n_workers = (num_threads == 0) ? default_hardware_threads() : num_threads;
+    n_workers = std::min<size_t>(std::max<size_t>(1, n_workers), std::min<size_t>(tensors.size(), 128));
+
+    std::vector<PerTensorScalarSummary> accs(tensors.size());
+    std::vector<P123WorkerAccum> workers(n_workers);
+    for (auto& w : workers) {
+        w.global_hist.assign(n_bins, 0);
+        w.scratch_hist.assign(n_bins, 0);
+    }
+
     constexpr std::array<uint32_t, 7> kOobK = {2, 4, 8, 16, 32, 64, 128};
     constexpr std::array<uint32_t, 7> kInbandK = {1, 3, 7, 15, 31, 63, 127};
 
-    parallel_for(tensors.size(), num_threads, [&](size_t idx, size_t) {
+    parallel_for(tensors.size(), n_workers, [&](size_t idx, size_t wid) {
         const auto& td = tensors[idx];
         auto& acc = accs[idx];
-        acc.name = td.name;
+        auto& wacc = workers[wid];
+        auto& lhist = wacc.scratch_hist;
+        std::fill(lhist.begin(), lhist.end(), 0);
+
         acc.byte_len = td.byte_length;
+        acc.full_elems = logical_element_count(td.byte_length, dt);
         acc.unaligned_16k = (td.byte_offset % kApplePage) != 0;
-        acc.hist.assign(n_bins, 0);
 
         TensorSample view(td, td.sample_cap);
         const uint8_t* ptr = view.data();
@@ -390,76 +389,107 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
                 h4[(b >> 4) & 3U]++;
                 h4[(b >> 6) & 3U]++;
             }
-            for (size_t k = 0; k < 4; ++k) acc.hist[k] = h4[k];
+            for (size_t k = 0; k < 4; ++k) lhist[k] = h4[k];
         } else if (W == 4) {
             acc.num_elems = blen * 2;
             uint64_t h16[16];
             histogram_nibbles_fast(ptr, blen, h16);
-            for (size_t b = 0; b < 16; ++b) acc.hist[b] = h16[b];
+            for (size_t b = 0; b < 16; ++b) lhist[b] = h16[b];
         } else if (W == 8) {
             acc.num_elems = blen;
             uint64_t h256[256];
             histogram_u8_fast(ptr, blen, h256);
-            for (size_t b = 0; b < 256; ++b) acc.hist[b] = h256[b];
+            for (size_t b = 0; b < 256; ++b) lhist[b] = h256[b];
             TensorSample tiles(td, 262144, 1024);
             acc.tile_elems = tiles.size();
             acc.tile128_oob2_esc = tiled_oob2_escapes_u8(tiles.data(), tiles.size(), 128);
             acc.tile1024_oob2_esc = tiled_oob2_escapes_u8(tiles.data(), tiles.size(), 1024);
+            if (evict_pages) tiles.evict_pages();
         } else if (W == 16) {
             acc.num_elems = blen / 2;
-            histogram_u16_fast(ptr, blen, acc.hist);
+            histogram_u16_fast(ptr, blen, lhist);
             for (size_t v = 0; v < 65536; ++v) {
-                uint64_t c = acc.hist[v];
+                uint64_t c = lhist[v];
                 if (c > 0) {
-                    acc.byte_lo_hist[v & 0xFF] += c;
-                    acc.byte_hi_hist[(v >> 8) & 0xFF] += c;
+                    wacc.byte_planes[0][v & 0xFF] += c;
+                    wacc.byte_planes[1][(v >> 8) & 0xFF] += c;
                 }
             }
-        } else {
-            // 32-bit: analyze upper 16 bits (sign + 8-bit exp + 7-bit mantissa = BF16 prefix)
+        } else if (W == 32) {
+            // 32-bit: analyze upper 16 bits (sign + 8-bit exp + 7-bit mantissa = BF16 prefix) + all 4 byte planes
             acc.num_elems = blen / 4;
-            const auto* u32p = reinterpret_cast<const uint32_t*>(ptr);
             for (size_t i = 0; i < acc.num_elems; ++i) {
-                uint32_t word = u32p[i];
+                uint32_t word = 0;
+                std::memcpy(&word, ptr + 4 * i, 4);
                 uint16_t hi = static_cast<uint16_t>(word >> 16);
                 if (dt == LogicalDType::FP32) {
-                    uint32_t mag = word & 0x7FFFFFFF;
-                    acc.fp32_neg_zero += word == 0x80000000;
-                    acc.fp32_nan += mag > 0x7F800000;
-                    acc.fp32_subnormal += mag && mag < 0x00800000;
+                    uint32_t mag = word & 0x7FFFFFFFU;
+                    acc.fp_neg_zero += (word == 0x80000000U);
+                    acc.fp_nan += (mag > 0x7F800000U);
+                    acc.fp_subnormal += (mag != 0 && mag < 0x00800000U);
                 }
-                acc.low0[ptr[4 * i]]++;
-                acc.low1[ptr[4 * i + 1]]++;
-                acc.hist[hi]++;
-                acc.byte_lo_hist[hi & 0xFF]++;
-                acc.byte_hi_hist[(hi >> 8) & 0xFF]++;
+                wacc.byte_planes[0][ptr[4 * i + 0]]++;
+                wacc.byte_planes[1][ptr[4 * i + 1]]++;
+                wacc.byte_planes[2][ptr[4 * i + 2]]++;
+                wacc.byte_planes[3][ptr[4 * i + 3]]++;
+                lhist[hi]++;
             }
+        } else {
+            // 64-bit: analyze upper 16 bits + all 8 byte planes
+            acc.num_elems = blen / 8;
+            for (size_t i = 0; i < acc.num_elems; ++i) {
+                uint64_t word = 0;
+                std::memcpy(&word, ptr + 8 * i, 8);
+                uint16_t hi = static_cast<uint16_t>(word >> 48);
+                if (dt == LogicalDType::FP64) {
+                    uint64_t mag = word & 0x7FFFFFFFFFFFFFFFULL;
+                    acc.fp_neg_zero += (word == 0x8000000000000000ULL);
+                    acc.fp_nan += (mag > 0x7FF0000000000000ULL);
+                    acc.fp_subnormal += (mag != 0 && mag < 0x0010000000000000ULL);
+                }
+                for (size_t bp = 0; bp < 8; ++bp) {
+                    wacc.byte_planes[bp][ptr[8 * i + bp]]++;
+                }
+                lhist[hi]++;
+            }
+        }
+
+        for (size_t v = 0; v < n_bins; ++v) {
+            wacc.global_hist[v] += lhist[v];
         }
 
         if (dt == LogicalDType::BF16 || dt == LogicalDType::FP32) {
             std::array<uint64_t, 256> counts{};
-            for (size_t v = 0; v < acc.hist.size(); ++v) counts[(v >> 7) & 255] += acc.hist[v];
+            for (size_t v = 0; v < lhist.size(); ++v) counts[(v >> 7) & 255] += lhist[v];
             std::partial_sort(counts.begin(), counts.begin() + 16, counts.end(), std::greater<>());
             for (unsigned bits : {3, 4}) {
                 acc.exp_escapes[bits - 3] = acc.num_elems -
                     std::accumulate(counts.begin(), counts.begin() + (1 << bits), uint64_t{0});
             }
         }
-        TensorSample runs(td, 65536 * W / 8);
+
+        TensorSample runs(td, 65536ULL * W / 8);
         if (W == 32) {
             std::vector<uint16_t> high(runs.size() / 4);
             for (size_t i = 0; i < high.size(); ++i) std::memcpy(&high[i], runs.data() + 4 * i + 2, 2);
-            compute_bitplane_runs_sample(reinterpret_cast<const uint8_t*>(high.data()), high.size() * 2, 16, acc);
+            size_t slab_b16 = std::max<size_t>(2, (runs.run_bytes() / 4) * 2);
+            compute_bitplane_runs_sample(reinterpret_cast<const uint8_t*>(high.data()), high.size() * 2, slab_b16, 16, wacc);
+        } else if (W == 64) {
+            std::vector<uint16_t> high(runs.size() / 8);
+            for (size_t i = 0; i < high.size(); ++i) std::memcpy(&high[i], runs.data() + 8 * i + 6, 2);
+            size_t slab_b16 = std::max<size_t>(2, (runs.run_bytes() / 8) * 2);
+            compute_bitplane_runs_sample(reinterpret_cast<const uint8_t*>(high.data()), high.size() * 2, slab_b16, 16, wacc);
         } else {
-            compute_bitplane_runs_sample(runs.data(), runs.size(), eff_W, acc);
+            compute_bitplane_runs_sample(runs.data(), runs.size(), runs.run_bytes(), eff_W, wacc);
         }
+        if (evict_pages) runs.evict_pages();
 
         // Sort symbol counts descending
         std::vector<std::pair<uint64_t, uint32_t>> sorted_syms;
         sorted_syms.reserve(256);
         for (size_t v = 0; v < n_bins; ++v) {
-            if (acc.hist[v] > 0) {
-                sorted_syms.emplace_back(acc.hist[v], static_cast<uint32_t>(v));
+            if (lhist[v] > 0) {
+                sorted_syms.emplace_back(lhist[v], static_cast<uint32_t>(v));
             }
         }
         acc.active_codes = static_cast<uint32_t>(sorted_syms.size());
@@ -468,7 +498,7 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             return a.second < b.second;
         });
 
-        acc.h0_bpw = shannon_entropy_from_counts(acc.hist.data(), n_bins, acc.num_elems);
+        acc.h0_bpw = shannon_entropy_from_counts(lhist.data(), n_bins, acc.num_elems);
 
         std::vector<uint64_t> prefix_cov(sorted_syms.size() + 1, 0);
         for (size_t i = 0; i < sorted_syms.size(); ++i) {
@@ -496,13 +526,31 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
         }
     });
 
-    // Reduce across all tensors
+    // Reduce across workers (O(n_workers)) and lightweight scalar summaries (O(tensors.size()))
     std::vector<uint64_t> global_hist(n_bins, 0);
+    std::array<uint64_t, 16> z_runs{}, o_runs{}, z_sum{}, o_sum{};
+    std::array<std::array<uint64_t, 256>, 8> glob_planes{};
+
+    for (const auto& wacc : workers) {
+        for (size_t v = 0; v < n_bins; ++v) global_hist[v] += wacc.global_hist[v];
+        for (size_t b = 0; b < eff_W; ++b) {
+            z_runs[b] += wacc.zero_runs[b];
+            o_runs[b] += wacc.one_runs[b];
+            z_sum[b] += wacc.zero_ones_sum[b];
+            o_sum[b] += wacc.one_ones_sum[b];
+        }
+        if (W >= 16) {
+            size_t n_bp = W / 8;
+            for (size_t bp = 0; bp < n_bp; ++bp) {
+                for (size_t b = 0; b < 256; ++b) {
+                    glob_planes[bp][b] += wacc.byte_planes[bp][b];
+                }
+            }
+        }
+    }
+
     uint64_t total_elems = 0;
     double weighted_tensor_h0 = 0.0;
-    std::array<uint64_t, 16> z_runs{}, o_runs{}, z_sum{}, o_sum{};
-    std::array<uint64_t, 256> glob_hi{}, glob_lo{}, low0{}, low1{};
-
     std::vector<uint32_t> active_vec;
     active_vec.reserve(accs.size());
     uint32_t max_active = 0;
@@ -518,29 +566,15 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
     uint64_t total_simd32_warps = 0;
     uint64_t total_simd32_esc_warps = 0;
 
-    for (const auto& acc : accs) {
+    for (size_t idx = 0; idx < accs.size(); ++idx) {
+        const auto& acc = accs[idx];
         total_elems += acc.num_elems;
-        out.p1.evaluated_bytes += acc.num_elems * W / 8;
+        out.p1.evaluated_bytes += (acc.num_elems * W) / 8;
         weighted_tensor_h0 += acc.h0_bpw * static_cast<double>(acc.num_elems);
-        for (size_t v = 0; v < n_bins; ++v) global_hist[v] += acc.hist[v];
-        for (size_t b = 0; b < eff_W; ++b) {
-            z_runs[b] += acc.zero_runs[b];
-            o_runs[b] += acc.one_runs[b];
-            z_sum[b] += acc.zero_ones_sum[b];
-            o_sum[b] += acc.one_ones_sum[b];
-        }
-        if (eff_W == 16) {
-            for (size_t b = 0; b < 256; ++b) {
-                low0[b] += acc.low0[b];
-                low1[b] += acc.low1[b];
-                glob_hi[b] += acc.byte_hi_hist[b];
-                glob_lo[b] += acc.byte_lo_hist[b];
-            }
-        }
         active_vec.push_back(acc.active_codes);
         if (acc.active_codes > max_active) {
             max_active = acc.active_codes;
-            max_active_name = acc.name;
+            max_active_name = tensors[idx].name;
         }
         total_128_slack += align_slack_u64(acc.byte_len, kCacheLine);
         total_16k_slack += align_slack_u64(acc.byte_len, kApplePage);
@@ -582,7 +616,6 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             out.p1.one_run_mean[b] = o_runs[b] ? static_cast<double>(o_sum[b]) / o_runs[b] : 0.0;
         }
 
-        // Pairwise mutual information I(b_i; b_j) directly from global_hist
         for (uint32_t i = 0; i < eff_W; ++i) {
             out.p1.mutual_info[i][i] = out.p1.plane_entropy[i];
             for (uint32_t j = i + 1; j < eff_W; ++j) {
@@ -610,7 +643,6 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             }
         }
 
-        // Constant MSB prefix bits (longest k from MSB where top prefix covers >= 98%)
         for (uint32_t prefix_bits = eff_W; prefix_bits >= 1; --prefix_bits) {
             uint32_t shift = eff_W - prefix_bits;
             size_t p_bins = 1ULL << prefix_bits;
@@ -627,7 +659,6 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             }
         }
 
-        // Field stream entropies (sign / exponent / mantissa)
         auto compute_field_entropies = [&](uint32_t sign_bit, uint32_t exp_shift, uint32_t exp_bits, uint32_t mant_bits) {
             if (sign_bit < eff_W) {
                 out.p1.sign_entropy_bits = out.p1.plane_entropy[sign_bit];
@@ -666,45 +697,68 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             case LogicalDType::FP16:
                 compute_field_entropies(15, 10, 5, 10);
                 break;
+            case LogicalDType::FP64:
+                compute_field_entropies(15, 4, 11, 4);
+                break;
             default:
                 compute_field_entropies(eff_W - 1, 0, 0, eff_W - 1);
                 break;
         }
 
-        if (eff_W == 16) {
-            out.p1.byte_plane_h0_bits = {
-                shannon_entropy_from_counts(glob_lo.data(), 256, total_elems),
-                shannon_entropy_from_counts(glob_hi.data(), 256, total_elems),
-            };
+        if (W >= 16) {
+            size_t n_bp = W / 8;
+            out.p1.byte_plane_h0_bits.resize(n_bp, 0.0);
+            for (size_t bp = 0; bp < n_bp; ++bp) {
+                out.p1.byte_plane_h0_bits[bp] =
+                    shannon_entropy_from_counts(glob_planes[bp].data(), 256, total_elems);
+            }
+            if (dt == LogicalDType::FP32) {
+                out.p1.mantissa_entropy_bits += out.p1.byte_plane_h0_bits[0] + out.p1.byte_plane_h0_bits[1];
+            } else if (dt == LogicalDType::FP64) {
+                for (size_t bp = 0; bp < 6; ++bp) {
+                    out.p1.mantissa_entropy_bits += out.p1.byte_plane_h0_bits[bp];
+                }
+            }
         }
     }
 
-    if (W == 32 && total_elems) {
-        double h0 = shannon_entropy_from_counts(low0.data(), 256, total_elems);
-        double h1 = shannon_entropy_from_counts(low1.data(), 256, total_elems);
-        out.p1.byte_plane_h0_bits.insert(out.p1.byte_plane_h0_bits.begin(), {h0, h1});
-        if (dt == LogicalDType::FP32) out.p1.mantissa_entropy_bits += h0 + h1;
-    }
-
     // --- Populate P2 ---
-    if (total_elems && (dt == LogicalDType::FP32 || dt == LogicalDType::FP16)) {
+    if (total_elems && (dt == LogicalDType::FP16 || dt == LogicalDType::FP32 || dt == LogicalDType::FP64)) {
         auto append_constant = [&](const auto& hist) {
             auto it = std::find(hist.begin(), hist.end(), total_elems);
             if (it == hist.end()) return false;
             out.p2.constant_low_bytes.push_back(static_cast<uint32_t>(it - hist.begin()));
             return true;
         };
-        if (dt == LogicalDType::FP16) append_constant(glob_lo);
-        else if (append_constant(low0)) append_constant(low1);
+        if (dt == LogicalDType::FP16) {
+            append_constant(glob_planes[0]);
+        } else if (dt == LogicalDType::FP32) {
+            if (append_constant(glob_planes[0])) append_constant(glob_planes[1]);
+        } else if (dt == LogicalDType::FP64) {
+            for (size_t bp = 0; bp < 6; ++bp) {
+                if (!append_constant(glob_planes[bp])) break;
+            }
+        }
     }
     if (total_elems && (dt == LogicalDType::BF16 || dt == LogicalDType::FP32)) {
         size_t width = W / 8 - out.p2.constant_low_bytes.size();
+        uint64_t full_total_elems = 0;
+        for (const auto& acc : accs) {
+            if (acc.num_elems) full_total_elems += std::max<uint64_t>(acc.full_elems, acc.num_elems);
+        }
         for (unsigned bits : {3, 4}) {
             uint64_t bytes = 0;
             for (const auto& acc : accs) {
-                if (acc.num_elems) bytes += exponent_lut_bytes(acc.num_elems, width, bits, acc.exp_escapes[bits - 3]);
+                if (!acc.num_elems) continue;
+                uint64_t t_elems = std::max<uint64_t>(acc.full_elems, acc.num_elems);
+                uint64_t t_esc = (t_elems > acc.num_elems)
+                    ? static_cast<uint64_t>(std::llround(
+                          static_cast<double>(acc.exp_escapes[bits - 3]) * static_cast<double>(t_elems) /
+                          static_cast<double>(acc.num_elems)))
+                    : acc.exp_escapes[bits - 3];
+                bytes += exponent_lut_bytes(t_elems, width, bits, t_esc);
             }
-            out.p1.exponent_lut_bpw.push_back(8.0 * bytes / total_elems);
+            out.p1.exponent_lut_bpw.push_back(8.0 * bytes / std::max<uint64_t>(1, full_total_elems));
         }
     }
     out.p2.symbol_space = static_cast<uint32_t>(n_bins);
@@ -761,11 +815,17 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
         for (uint32_t m = 1; m < 8; ++m) {
             out.p2.subnormal_count += global_hist[m] + global_hist[0x80 | m];
         }
-    } else if (dt == LogicalDType::FP32) {
+    } else if (dt == LogicalDType::FP8_E5M2) {
+        out.p2.neg_zero_count = global_hist[0x80];
+        for (uint32_t m = 1; m < 4; ++m) {
+            out.p2.nan_count += global_hist[0x7C | m] + global_hist[0xFC | m];
+            out.p2.subnormal_count += global_hist[m] + global_hist[0x80 | m];
+        }
+    } else if (dt == LogicalDType::FP32 || dt == LogicalDType::FP64) {
         for (const auto& acc : accs) {
-            out.p2.neg_zero_count += acc.fp32_neg_zero;
-            out.p2.nan_count += acc.fp32_nan;
-            out.p2.subnormal_count += acc.fp32_subnormal;
+            out.p2.neg_zero_count += acc.fp_neg_zero;
+            out.p2.nan_count += acc.fp_nan;
+            out.p2.subnormal_count += acc.fp_subnormal;
         }
     } else if (dt == LogicalDType::BF16) {
         out.p2.neg_zero_count = global_hist[0x8000];
@@ -822,16 +882,18 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             std::string worst;
             std::vector<double> rates;
             rates.reserve(accs.size());
-            for (const auto& acc : accs) {
+            for (size_t idx = 0; idx < accs.size(); ++idx) {
+                const auto& acc = accs[idx];
                 uint64_t e = acc.oob_escapes[ki];
                 sum_esc += e;
                 double r = acc.num_elems ? static_cast<double>(e) / static_cast<double>(acc.num_elems) : 0.0;
                 rates.push_back(r);
-                if (e > max_esc || worst.empty()) {
-                    if (e >= max_esc) {
-                        max_esc = e;
-                        worst = acc.name;
-                    }
+                uint64_t projected_e = (acc.full_elems > acc.num_elems && acc.num_elems > 0)
+                    ? static_cast<uint64_t>(std::ceil(r * static_cast<double>(acc.full_elems)))
+                    : e;
+                if (projected_e >= max_esc || worst.empty()) {
+                    max_esc = projected_e;
+                    worst = tensors[idx].name;
                 }
             }
             pt.escape_rate_mean = total_elems ? static_cast<double>(sum_esc) / static_cast<double>(total_elems) : 0.0;
@@ -841,17 +903,17 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             pt.max_escapes_elements = max_esc;
             pt.worst_tensor = worst;
 
-            // Cost: k bits/elem + (u16 offset + W-bit literal) per escape + LUT table + 32-bit count per 65536 subtile
             double avg_elems = accs.empty() ? 1.0 : static_cast<double>(total_elems) / static_cast<double>(accs.size());
+            double tail_bits = static_cast<double>(W > eff_W ? (W - eff_W) : 0);
             double header_bpw = (pt.k_entries * eff_W + std::ceil(avg_elems / 65536.0) * 32.0) / std::max(1.0, avg_elems);
-            pt.effective_bpw = static_cast<double>(idx_bits) + pt.escape_rate_mean * (16.0 + eff_W) + header_bpw;
+            pt.effective_bpw = tail_bits + static_cast<double>(idx_bits) + pt.escape_rate_mean * (16.0 + eff_W) + header_bpw;
 
             if (ki == 1 && total_simd32_warps > 0) {
                 pt.simd32_prob_any_escape =
                     static_cast<double>(total_simd32_esc_warps) / static_cast<double>(total_simd32_warps);
                 pt.simd32_effective_bpw =
-                    static_cast<double>(idx_bits) + (1.0 / 32.0) + pt.simd32_prob_any_escape * (32.0 / 32.0) +
-                    pt.escape_rate_mean * eff_W;
+                    tail_bits + static_cast<double>(idx_bits) + (1.0 / 32.0) +
+                    pt.simd32_prob_any_escape * (32.0 / 32.0) + pt.escape_rate_mean * eff_W;
             }
             out.p3.oob_curves.push_back(std::move(pt));
         }
@@ -867,16 +929,18 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             std::string worst;
             std::vector<double> rates;
             rates.reserve(accs.size());
-            for (const auto& acc : accs) {
+            for (size_t idx = 0; idx < accs.size(); ++idx) {
+                const auto& acc = accs[idx];
                 uint64_t e = acc.inband_escapes[ki];
                 sum_esc += e;
                 double r = acc.num_elems ? static_cast<double>(e) / static_cast<double>(acc.num_elems) : 0.0;
                 rates.push_back(r);
-                if (e > max_esc || worst.empty()) {
-                    if (e >= max_esc) {
-                        max_esc = e;
-                        worst = acc.name;
-                    }
+                uint64_t projected_e = (acc.full_elems > acc.num_elems && acc.num_elems > 0)
+                    ? static_cast<uint64_t>(std::ceil(r * static_cast<double>(acc.full_elems)))
+                    : e;
+                if (projected_e >= max_esc || worst.empty()) {
+                    max_esc = projected_e;
+                    worst = tensors[idx].name;
                 }
             }
             pt.escape_rate_mean = total_elems ? static_cast<double>(sum_esc) / static_cast<double>(total_elems) : 0.0;
@@ -886,8 +950,9 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
             pt.max_escapes_elements = max_esc;
             pt.worst_tensor = worst;
             double avg_elems = accs.empty() ? 1.0 : static_cast<double>(total_elems) / static_cast<double>(accs.size());
+            double tail_bits = static_cast<double>(W > eff_W ? (W - eff_W) : 0);
             double header_bpw = (pt.k_entries * eff_W) / std::max(1.0, avg_elems);
-            pt.effective_bpw = static_cast<double>(idx_bits) + pt.escape_rate_mean * eff_W + header_bpw;
+            pt.effective_bpw = tail_bits + static_cast<double>(idx_bits) + pt.escape_rate_mean * eff_W + header_bpw;
             out.p3.inband_curves.push_back(std::move(pt));
         }
     }
